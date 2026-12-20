@@ -3,6 +3,7 @@ import { expiredMonths, isRuntimeReset, monthPrefix, nextExpiry, runtimeAsker } 
 import { alarmAt, expiredPrefixes } from "../src/prefix.ts";
 import { PI_VERSION } from "../src/testing.ts";
 import { IMAGE_TOKENS, worstUsd } from "../src/usage.ts";
+import type { AskInput, AskResult } from "../src/types.ts";
 import { ask, type TestShape } from "./fake.ts";
 
 const at = (y: number, m: number, d = 1, h = 0) => Date.UTC(y, m - 1, d, h - 9);
@@ -52,8 +53,11 @@ describe("runtimeAsker", () => {
       if (call.mock.calls.length <= times) throw cause;
       return result;
     });
-    const once = (i: { once?: boolean }) => i.once === true;
-    return { call, asker: runtimeAsker<TestShape>(() => ({ ask: call }), once, async () => {}) };
+    const asker = runtimeAsker<AskInput<TestShape>, AskResult<TestShape>>(() => ({ ask: call }), {
+      retryable: (input) => input.once === true,
+      wait: async () => {},
+    });
+    return { call, asker };
   };
 
   it("やり直してよい回だけ、落ち直しで1回だけ、同じ番号でやり直す", async () => {
