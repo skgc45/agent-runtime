@@ -173,7 +173,7 @@ export function host(a: App<TestShape> = app(), s: Store = sqlStorage()) {
     blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn(),
     abort,
   } as unknown as DurableObjectState;
-  return { rt: new RuntimeHost<TestShape>(ctx, { app: a }), s, abort, ctx };
+  return { rt: new RuntimeHost<TestShape>(ctx, { app: () => a }), s, abort, ctx };
 }
 
 export const says = (text: string, usage?: PiReply["usage"]): PiReply => ({

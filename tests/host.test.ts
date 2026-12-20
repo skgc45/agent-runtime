@@ -221,7 +221,7 @@ describe("保存の位置", () => {
       getCurrentBookmark: async () => "b1",
       onNextSessionRestoreBookmark: async (b: string) => `undo-${b}`,
     });
-    const rt = new RuntimeHost<TestShape>(ctx, { app: app() });
+    const rt = new RuntimeHost<TestShape>(ctx, { app });
     expect(open).not.toHaveBeenCalled();
     await expect(rt.ask(ask())).rejects.toThrow("開けない");
     vi.useFakeTimers();

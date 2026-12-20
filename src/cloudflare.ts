@@ -10,7 +10,8 @@ const FALLBACK_MS = 60_000;
 const ABORT_AFTER_MS = 1_000;
 
 export type HostOptions<S extends Shape> = {
-  app: App<S>;
+  /** pi を開くときに1回呼ばれる */
+  app: () => App<S>;
   /** アプリの表の片づけ。開いたとき・月が替わったとき・アラームのたびに呼ばれる */
   onSweep?: (now: number) => Promise<void>;
 };
@@ -25,6 +26,7 @@ export class RuntimeHost<S extends Shape> {
   readonly #ctx: DurableObjectState;
   readonly #o: HostOptions<S>;
   #core: RuntimeCore<S> | undefined;
+  #keepTurns = true;
   #opening: Promise<RuntimeCore<S>> | undefined;
   #armQueue: Promise<void> = Promise.resolve();
   #alarming: Promise<void> | undefined;
@@ -50,8 +52,10 @@ export class RuntimeHost<S extends Shape> {
     const current = await storage.getAlarm();
     if (current === null || current > fallback) await storage.setAlarm(fallback);
     await this.ledger.init();
+    const app = this.#o.app();
+    this.#keepTurns = app.keepTurns;
     this.#core = await RuntimeCore.open<S>({
-      app: this.#o.app,
+      app,
       ledger: this.ledger,
       openStorage: (prefix) =>
         SqliteStorage.open(new DurableObjectSqliteDatabase(storage), { prefix }),
@@ -96,7 +100,7 @@ export class RuntimeHost<S extends Shape> {
       wake: active ? { ...wake, active } : wake,
       now: Date.now(),
       prefixes: await livePrefixes(this.db),
-      due: await this.ledger.nextDue(this.#o.app.keepTurns),
+      due: await this.ledger.nextDue(this.#keepTurns),
     });
     if (at === null) await this.#ctx.storage.deleteAlarm();
     else await this.#ctx.storage.setAlarm(at);
