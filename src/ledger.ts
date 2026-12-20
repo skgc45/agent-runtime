@@ -1,0 +1,549 @@
+import { jstMonth } from "./jst.ts";
+import { expiredMonths } from "./prefix.ts";
+import type { TraceCall, UsageNumbers } from "./types.ts";
+import type { UsageRow } from "./usage.ts";
+
+type Value = string | number | null;
+
+export type SqlExec = {
+  exec(sql: string): Promise<void>;
+  run(sql: string, ...params: Value[]): Promise<void>;
+  runCounted(sql: string, ...params: Value[]): Promise<number>;
+  get<T extends object>(sql: string, ...params: Value[]): Promise<T | undefined>;
+  all<T extends object>(sql: string, ...params: Value[]): Promise<T[]>;
+};
+
+export type SqlDb = SqlExec & {
+  transaction<T>(callback: (tx: SqlExec) => Promise<T>): Promise<T>;
+};
+
+// budget_left は notes_json の前の形。列は落とさず、前の版で始めた回の再開でだけ読む
+const SCHEMA = [
+  `create table if not exists rt_conversation (
+    id text primary key, pi_id integer not null, prefix text not null, shape text not null, last_at integer not null
+  )`,
+  `create table if not exists rt_run (
+    request_id text primary key,
+    conv_key text not null, pi_conv integer, submission_id integer,
+    kind text not null, run_id text not null, month text not null,
+    attempt integer not null,
+    status text not null,
+    started_at integer not null, finished_at integer,
+    gate_json text, gate_state text,
+    budget_left integer not null, responses integer not null default 0,
+    result_json text
+  )`,
+  "create index if not exists rt_run_conv on rt_run (conv_key)",
+  `create table if not exists rt_call (
+    run_id text not null, call_id text not null, seq integer not null,
+    name text not null, input_json text not null, result text not null,
+    primary key (run_id, call_id)
+  )`,
+  `create table if not exists turn (
+    conv_key text not null, seq integer not null, month text not null,
+    at integer not null, role text not null,
+    text text not null, flags text, request_id text,
+    primary key (conv_key, seq)
+  )`,
+  `create table if not exists usage_event (
+    id integer primary key autoincrement,
+    at integer not null, month text not null,
+    run_id text not null, kind text not null, attempt integer not null,
+    model text not null,
+    input integer not null, output integer not null,
+    cache_read integer not null, cache_write integer not null,
+    cost_usd real not null,
+    reserved integer not null default 0
+  )`,
+  "create index if not exists usage_month on usage_event (month)",
+  "create index if not exists usage_run on usage_event (run_id)",
+];
+
+const ADDED: Record<string, Record<string, string>> = {
+  rt_run: {
+    context_json: "text",
+    notes_json: "text",
+    once: "integer not null default 0",
+    retry_model: "text",
+    notify_due: "integer",
+  },
+  usage_event: { source: "text not null default 'model'" },
+};
+
+const RESULT_KEEP_MS = 60 * 60_000;
+const NOTIFY_MIN_MS = 60_000;
+const NOTIFY_MAX_MS = 60 * 60_000;
+
+export type ConvRow = { id: string; piId: number; prefix: string; shape: string; lastAt: number };
+
+export type RunRow = {
+  request_id: string;
+  conv_key: string;
+  pi_conv: number | null;
+  submission_id: number | null;
+  kind: string;
+  run_id: string;
+  month: string;
+  attempt: number;
+  status: "running" | "done" | "error";
+  started_at: number;
+  finished_at: number | null;
+  budget_left: number;
+  responses: number;
+  gate_json: string | null;
+  gate_state: string | null;
+  result_json: string | null;
+  context_json: string | null;
+  notes_json: string | null;
+  once: number;
+  retry_model: string | null;
+  notify_due: number | null;
+};
+
+export type Claim = { state: "new" } | { state: "conflict" } | { state: "exists"; row: RunRow };
+
+export type UsageOwner = { runId: string; kind: string; attempt: number };
+
+type NewTurn = {
+  convKey: string;
+  month: string;
+  now: number;
+  role: "user" | "assistant";
+  text: string;
+  flags: string[];
+  requestId: string;
+};
+
+async function addTurn(tx: SqlExec, a: NewTurn): Promise<void> {
+  await tx.run(
+    `insert into turn (conv_key, seq, month, at, role, text, flags, request_id)
+     values (?, (select coalesce(max(seq), 0) + 1 from turn where conv_key = ?), ?, ?, ?, ?, ?, ?)`,
+    a.convKey,
+    a.convKey,
+    a.month,
+    a.now,
+    a.role,
+    a.text,
+    a.flags.length === 0 ? null : JSON.stringify(a.flags),
+    a.requestId,
+  );
+}
+
+/** Durable Object の SQLite に持つ、回・会話・使用量の控え */
+export class RunLedger {
+  readonly #db: SqlDb;
+
+  constructor(db: SqlDb) {
+    this.#db = db;
+  }
+
+  async init(): Promise<void> {
+    for (const sql of SCHEMA) await this.#db.exec(sql);
+    for (const [table, columns] of Object.entries(ADDED)) {
+      const rows = await this.#db.all<{ name: string }>(`pragma table_info(${table})`);
+      const have = new Set(rows.map((r) => r.name));
+      for (const [name, type] of Object.entries(columns)) {
+        if (!have.has(name)) await this.#db.exec(`alter table ${table} add column ${name} ${type}`);
+      }
+    }
+  }
+
+  async conversation(id: string): Promise<ConvRow | undefined> {
+    const r = await this.#db.get<{ pi_id: number; prefix: string; shape: string; last_at: number }>(
+      "select pi_id, prefix, shape, last_at from rt_conversation where id = ?",
+      id,
+    );
+    return r && { id, piId: r.pi_id, prefix: r.prefix, shape: r.shape, lastAt: r.last_at };
+  }
+
+  putConversation(row: ConvRow): Promise<void> {
+    return this.#db.run(
+      `insert into rt_conversation (id, pi_id, prefix, shape, last_at) values (?, ?, ?, ?, ?)
+       on conflict (id) do update set pi_id = excluded.pi_id, prefix = excluded.prefix, shape = excluded.shape, last_at = excluded.last_at`,
+      row.id,
+      row.piId,
+      row.prefix,
+      row.shape,
+      row.lastAt,
+    );
+  }
+
+  deleteConversation(id: string): Promise<void> {
+    return this.#db.run("delete from rt_conversation where id = ?", id);
+  }
+
+  async dropPrefixes(prefixes: string[]): Promise<void> {
+    for (const p of prefixes) {
+      await this.#db.run("delete from rt_conversation where prefix = ?", p);
+    }
+  }
+
+  /** 同じ requestId の2回目と、同じ会話のキーを別の種類で使うことを、ここで1度に見る */
+  claim(a: {
+    requestId: string;
+    convKey: string;
+    kind: string;
+    runId: string;
+    now: number;
+    context: object;
+    notes: object;
+    once: boolean;
+  }): Promise<Claim> {
+    return this.#db.transaction(async (tx): Promise<Claim> => {
+      const row = await tx.get<RunRow>("select * from rt_run where request_id = ?", a.requestId);
+      if (row) {
+        return row.conv_key === a.convKey && row.kind === a.kind
+          ? { state: "exists", row }
+          : { state: "conflict" };
+      }
+      const other = await tx.get(
+        "select 1 as hit from rt_run where conv_key = ? and kind <> ? limit 1",
+        a.convKey,
+        a.kind,
+      );
+      if (other) return { state: "conflict" };
+      await tx.run(
+        `insert into rt_run (request_id, conv_key, kind, run_id, month, attempt, status, started_at, budget_left, context_json, notes_json, once)
+         values (?, ?, ?, ?, ?, 1, 'running', ?, 0, ?, ?, ?)`,
+        a.requestId,
+        a.convKey,
+        a.kind,
+        a.runId,
+        jstMonth(a.now),
+        a.now,
+        JSON.stringify(a.context),
+        JSON.stringify(a.notes),
+        a.once ? 1 : 0,
+      );
+      return { state: "new" };
+    });
+  }
+
+  run(requestId: string): Promise<RunRow | undefined> {
+    return this.#db.get<RunRow>("select * from rt_run where request_id = ?", requestId);
+  }
+
+  running(): Promise<RunRow[]> {
+    return this.#db.all<RunRow>(
+      "select * from rt_run where status = 'running' order by started_at, rowid",
+    );
+  }
+
+  /** pi に渡す前の控え。もう締めてある回なら false */
+  begin(
+    requestId: string,
+    a: {
+      piConv: number;
+      month: string;
+      convKey: string;
+      /** turn に残す問い。残さないなら null */
+      text: string | null;
+      gate: object | null;
+      now: number;
+    },
+  ): Promise<boolean> {
+    return this.#db.transaction(async (tx) => {
+      const n = await tx.runCounted(
+        "update rt_run set pi_conv = ?, month = ?, gate_json = ? where request_id = ? and status = 'running'",
+        a.piConv,
+        a.month,
+        a.gate === null ? null : JSON.stringify(a.gate),
+        requestId,
+      );
+      if (n === 0) return false;
+      if (a.text !== null) {
+        await addTurn(tx, { ...a, text: a.text, role: "user", flags: [], requestId });
+      }
+      return true;
+    });
+  }
+
+  /** 上のモデルでのやり直しの控え。1回目の検査の状態と道具の結果は消す。もう締めてある回なら false */
+  beginRetry(
+    requestId: string,
+    a: { piConv: number; attempt: number; notes: object; model: string },
+  ): Promise<boolean> {
+    return this.#db.transaction(async (tx) => {
+      const n = await tx.runCounted(
+        `update rt_run set pi_conv = ?, submission_id = null, attempt = ?, responses = 0, notes_json = ?, retry_model = ?, gate_state = null
+         where request_id = ? and status = 'running'`,
+        a.piConv,
+        a.attempt,
+        JSON.stringify(a.notes),
+        a.model,
+        requestId,
+      );
+      if (n === 0) return false;
+      await tx.run(
+        "delete from rt_call where run_id = (select run_id from rt_run where request_id = ?)",
+        requestId,
+      );
+      return true;
+    });
+  }
+
+  saveGate(requestId: string, state: object): Promise<void> {
+    return this.#db.run(
+      "update rt_run set gate_state = ? where request_id = ? and status = 'running'",
+      JSON.stringify(state),
+      requestId,
+    );
+  }
+
+  submitted(requestId: string, submissionId: number): Promise<void> {
+    return this.#db.run(
+      "update rt_run set submission_id = ? where request_id = ?",
+      submissionId,
+      requestId,
+    );
+  }
+
+  progress(requestId: string, a: { responses: number; notes: object }): Promise<void> {
+    return this.#db.run(
+      "update rt_run set responses = ?, notes_json = ? where request_id = ? and status = 'running'",
+      a.responses,
+      JSON.stringify(a.notes),
+      requestId,
+    );
+  }
+
+  /** 終わった道具の控え。走り直した道具は callId で置き換える */
+  recordCall(run: { requestId: string; runId: string }, callId: string, call: TraceCall, notes: object) {
+    return this.#db.transaction(async (tx) => {
+      const n = await tx.runCounted(
+        "update rt_run set notes_json = ? where request_id = ? and status = 'running'",
+        JSON.stringify(notes),
+        run.requestId,
+      );
+      if (n === 0) return;
+      await tx.run(
+        `insert into rt_call (run_id, call_id, seq, name, input_json, result)
+         values (?, ?, (select coalesce(max(seq), 0) + 1 from rt_call where run_id = ?), ?, ?, ?)
+         on conflict (run_id, call_id) do update set result = excluded.result`,
+        run.runId,
+        callId,
+        run.runId,
+        call.name,
+        JSON.stringify(call.input ?? null),
+        call.result,
+      );
+    });
+  }
+
+  async callsOf(runId: string): Promise<(TraceCall & { callId: string })[]> {
+    const rows = await this.#db.all<{
+      call_id: string;
+      name: string;
+      input_json: string;
+      result: string;
+    }>("select call_id, name, input_json, result from rt_call where run_id = ? order by seq", runId);
+    return rows.map((r) => ({
+      callId: r.call_id,
+      name: r.name,
+      input: JSON.parse(r.input_json) as unknown,
+      result: r.result,
+    }));
+  }
+
+  /** 締める。先に締めてあれば何もせず false */
+  finish(
+    requestId: string,
+    a: {
+      status: "done" | "error";
+      result: object;
+      now: number;
+      /** turn に残す答え。残さないなら null */
+      answer: { text: string; flags: string[] } | null;
+      /** 確定の通知を送り直す時刻。通知しないなら null */
+      notifyDue: number | null;
+    },
+  ): Promise<boolean> {
+    return this.#db.transaction(async (tx) => {
+      const row = await tx.get<RunRow>(
+        "select * from rt_run where request_id = ? and status = 'running'",
+        requestId,
+      );
+      if (!row) return false;
+      await tx.run(
+        "update rt_run set status = ?, finished_at = ?, result_json = ?, notify_due = ? where request_id = ?",
+        a.status,
+        a.now,
+        JSON.stringify(a.result),
+        a.notifyDue,
+        requestId,
+      );
+      if (a.answer && row.once === 0) {
+        await addTurn(tx, {
+          convKey: row.conv_key,
+          month: row.month,
+          now: a.now,
+          role: "assistant",
+          text: a.answer.text,
+          flags: a.answer.flags,
+          requestId,
+        });
+      }
+      if (a.notifyDue === null) await clearRun(tx, row);
+      return true;
+    });
+  }
+
+  /** 締めて、まだ通知の届いていない回 */
+  unsettled(now: number): Promise<RunRow[]> {
+    return this.#db.all<RunRow>(
+      "select * from rt_run where notify_due is not null and notify_due <= ? order by finished_at",
+      now,
+    );
+  }
+
+  /** 通知が届いた。回の材料はもう要らない */
+  settled(row: RunRow): Promise<void> {
+    return this.#db.transaction((tx) => clearRun(tx, row));
+  }
+
+  /** 締めてからの長さだけ間をあける（1分から1時間） */
+  postpone(row: RunRow, now: number): Promise<void> {
+    const wait = Math.min(Math.max(now - (row.finished_at ?? now), NOTIFY_MIN_MS), NOTIFY_MAX_MS);
+    return this.#db.run(
+      "update rt_run set notify_due = ? where request_id = ? and notify_due is not null",
+      now + wait,
+      row.request_id,
+    );
+  }
+
+  /** 二度目の返答に要る時間を過ぎた結果を消す */
+  dropResults(now: number): Promise<void> {
+    return this.#db.run(
+      "update rt_run set result_json = null where result_json is not null and notify_due is null and finished_at <= ?",
+      now - RESULT_KEEP_MS,
+    );
+  }
+
+  /** 次に片づけの要る時刻 */
+  async nextDue(keepResults: boolean): Promise<number | null> {
+    const notify = await this.#db.get<{ at: number | null }>(
+      "select min(notify_due) as at from rt_run",
+    );
+    const result = keepResults
+      ? undefined
+      : await this.#db.get<{ at: number | null }>(
+          "select min(finished_at) as at from rt_run where result_json is not null and notify_due is null",
+        );
+    const times = [notify?.at ?? null, result?.at == null ? null : result.at + RESULT_KEEP_MS];
+    const live = times.filter((t): t is number => t !== null);
+    return live.length === 0 ? null : Math.min(...live);
+  }
+
+  /** 送る前に、かかりうる額を仮に足しておく。応答を見ずに落ちた分がこれで残る */
+  async reserve(
+    owner: UsageOwner,
+    a: { model: string; costUsd: number; now: number },
+  ): Promise<number> {
+    const row = await this.#db.get<{ id: number }>(
+      `insert into usage_event (at, month, run_id, kind, attempt, model, input, output, cache_read, cache_write, cost_usd, reserved)
+       values (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 1) returning id`,
+      a.now,
+      jstMonth(a.now),
+      owner.runId,
+      owner.kind,
+      owner.attempt,
+      a.model,
+      a.costUsd,
+    );
+    if (!row) throw new Error("使用量の見込みを書けませんでした");
+    return row.id;
+  }
+
+  rereserve(id: number, costUsd: number): Promise<void> {
+    return this.#db.run(
+      "update usage_event set cost_usd = ? where id = ? and reserved = 1",
+      costUsd,
+      id,
+    );
+  }
+
+  async record(
+    owner: UsageOwner,
+    a: UsageNumbers & {
+      now: number;
+      source: UsageRow["source"];
+      reservation?: number | undefined;
+    },
+  ): Promise<void> {
+    const numbers = [a.model, a.input, a.output, a.cacheRead, a.cacheWrite, a.costUsd] as const;
+    if (a.reservation !== undefined) {
+      await this.#db.run(
+        `update usage_event set model = ?, input = ?, output = ?, cache_read = ?, cache_write = ?, cost_usd = ?, reserved = 0
+         where id = ?`,
+        ...numbers,
+        a.reservation,
+      );
+      return;
+    }
+    await this.#db.run(
+      `insert into usage_event (at, month, run_id, kind, attempt, source, model, input, output, cache_read, cache_write, cost_usd)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      a.now,
+      jstMonth(a.now),
+      owner.runId,
+      owner.kind,
+      owner.attempt,
+      a.source,
+      ...numbers,
+    );
+  }
+
+  /** 見込みの行も含めた、今月の合計（ドル） */
+  async monthUsd(now: number): Promise<number> {
+    const row = await this.#db.get<{ usd: number | null }>(
+      "select sum(cost_usd) as usd from usage_event where month = ?",
+      jstMonth(now),
+    );
+    return row?.usd ?? 0;
+  }
+
+  async usageOf(runId: string): Promise<UsageRow[]> {
+    const rows = await this.#db.all<{
+      model: string;
+      input: number;
+      output: number;
+      cache_read: number;
+      cache_write: number;
+      cost_usd: number;
+      reserved: number;
+      source: UsageRow["source"];
+    }>("select * from usage_event where run_id = ? order by id", runId);
+    return rows.map((r) => ({
+      model: r.model,
+      input: r.input,
+      output: r.output,
+      cacheRead: r.cache_read,
+      cacheWrite: r.cache_write,
+      costUsd: r.cost_usd,
+      reserved: r.reserved === 1,
+      source: r.source,
+    }));
+  }
+
+  /** 会話と同じ期限で、やり取りと締めた回を消す。使用量は残す */
+  async dropExpired(now: number): Promise<void> {
+    const rows = await this.#db.all<{ month: string }>(
+      "select month from turn union select month from rt_run where status <> 'running' and notify_due is null",
+    );
+    for (const m of expiredMonths(rows.map((r) => r.month), now)) {
+      await this.#db.run("delete from turn where month = ?", m);
+      await this.#db.run(
+        "delete from rt_run where month = ? and status <> 'running' and notify_due is null",
+        m,
+      );
+    }
+  }
+}
+
+async function clearRun(tx: SqlExec, row: RunRow): Promise<void> {
+  await tx.run("delete from rt_call where run_id = ?", row.run_id);
+  await tx.run(
+    "update rt_run set notify_due = null, context_json = null, notes_json = null, gate_json = null, gate_state = null where request_id = ?",
+    row.request_id,
+  );
+}

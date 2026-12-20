@@ -1,0 +1,100 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { RunLedger } from "./ledger.ts";
+import type { LiveRun, Stop } from "./run.ts";
+import type { Shape, Spend, UsageNumbers, UsageTotals } from "./types.ts";
+import { spentUsd, totalsOf, worstUsd } from "./usage.ts";
+
+const UNTRACKED = { runId: "untracked", kind: "unknown", attempt: 1 };
+
+type Model = { id: string } & Parameters<typeof worstUsd>[0];
+
+/** 使った分の足し込みと、回の上限の判定 */
+export class Metering<S extends Shape> {
+  readonly #ledger: RunLedger;
+  readonly #spend: Spend<S>;
+  readonly #reserve: boolean;
+  readonly #now: () => number;
+  /** pi の会話ごとの、応答を待っている見込みの行 */
+  readonly #reservations = new Map<number, number>();
+
+  constructor(ledger: RunLedger, o: { spend: Spend<S>; reserve: boolean; now: () => number }) {
+    this.#ledger = ledger;
+    this.#spend = o.spend;
+    this.#reserve = o.reserve;
+    this.#now = o.now;
+  }
+
+  /** 断るときは投げる。鍵を渡す前に呼ぶ */
+  async allow(): Promise<void> {
+    const hit = await this.#spend.block?.();
+    if (hit) throw new Error(hit.message);
+  }
+
+  async reserve(
+    conversationId: number,
+    run: LiveRun<S> | undefined,
+    model: Model,
+    payload: unknown,
+  ): Promise<void> {
+    if (!this.#reserve) return;
+    const costUsd = worstUsd(model, payload);
+    const open = this.#reservations.get(conversationId);
+    if (open !== undefined) return this.#ledger.rereserve(open, costUsd);
+    const id = await this.#ledger.reserve(run ?? UNTRACKED, {
+      model: model.id,
+      costUsd,
+      now: this.#now(),
+    });
+    this.#reservations.set(conversationId, id);
+  }
+
+  /** 応答を見ないまま回が終わった。見込みの行は残し、次の要求には使わない */
+  release(conversationId: number): void {
+    this.#reservations.delete(conversationId);
+  }
+
+  async record(
+    conversationId: number,
+    run: LiveRun<S> | undefined,
+    message: AssistantMessage,
+  ): Promise<void> {
+    const u = message.usage;
+    const reservation = this.#reservations.get(conversationId);
+    this.#reservations.delete(conversationId);
+    // 応答が途中で切れると、出力の数が届かないまま終わる。見込みの行を残す
+    const broken = message.stopReason === "error" && message.rawStopReason === undefined;
+    if (broken && u.totalTokens > 0 && reservation !== undefined) return;
+    await this.#ledger.record(run ?? UNTRACKED, {
+      model: message.model,
+      input: u.input,
+      output: u.output,
+      cacheRead: u.cacheRead,
+      cacheWrite: u.cacheWrite,
+      costUsd: u.cost.total,
+      now: this.#now(),
+      source: "model",
+      reservation,
+    });
+  }
+
+  addTool(run: LiveRun<S>, usage: UsageNumbers): Promise<void> {
+    return this.#ledger.record(run, { ...usage, now: this.#now(), source: "tool" });
+  }
+
+  async usageOf(runId: string): Promise<UsageTotals> {
+    return totalsOf(await this.#ledger.usageOf(runId));
+  }
+
+  async overCap(run: LiveRun<S>): Promise<boolean> {
+    const { capUsd } = run.limits;
+    return capUsd !== null && spentUsd(await this.usageOf(run.runId)) >= capUsd;
+  }
+
+  /** 続きを呼ばせずに止める理由 */
+  async stopReason(run: LiveRun<S>): Promise<Stop | null> {
+    if (run.late(this.#now())) return { reason: "late", message: null };
+    if (await this.overCap(run)) return { reason: "cap", message: null };
+    const hit = await this.#spend.block?.();
+    return hit ? { reason: "spend", message: hit.message } : null;
+  }
+}

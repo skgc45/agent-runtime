@@ -1,0 +1,255 @@
+import type { z } from "zod";
+
+/** アプリごとに決まる型。どれも DO の保存と RPC を通るので、JSON にできる値に限る */
+export type Shape = {
+  kind: string;
+  /** 回に付く値（誰の回かなど）。再開で戻る */
+  context: object;
+  /** 道具が書き換える控え（読める残り・検索の回数・出典など）。再開で戻る */
+  notes: object;
+  gateSpec: object;
+  gateState: object;
+  /** アプリ固有の戻り値 */
+  extra: object;
+};
+
+export type Thinking = "low" | "medium" | "high";
+
+/** 上のモデルで1回だけやり直すときに替えるもの。書かないものは最初の回のまま */
+export type RetryProfile = {
+  model: string;
+  instructions?: string;
+  thinkingLevel?: Thinking;
+  maxTokens?: number;
+};
+
+export type AskInput<S extends Shape> = {
+  conversationId: string;
+  /** 同じ番号の2回目は、回を増やさず1回目に合流する */
+  requestId: string;
+  kind: S["kind"];
+  context: S["context"];
+  text: string;
+  /** 毎回変わる前置き。本文の前に付く。会話に固定する指示書には入れない */
+  preface?: string;
+  /** 会話の中で変わらない指示書と道具。変わると新しい pi の会話を始める */
+  instructions: string;
+  toolNames: string[];
+  notes: S["notes"];
+  model?: string;
+  /** 無ければ medium */
+  thinkingLevel?: Thinking;
+  /** 登録した値（ModelOptions.customCaps）だけ。無ければモデルごとの既定 */
+  maxTokens?: number;
+  gate?: S["gateSpec"];
+  retry?: RetryProfile;
+  /** 1回きりの文。会話の対応もやり取りの控えも残さない */
+  once?: boolean;
+  /** 新しい pi の会話を始める回にだけ、前置きの前に付ける。関数は DO の中から呼ぶときだけ渡せる */
+  history?: string | (() => Promise<string | undefined>);
+  runId?: string;
+  now?: number;
+};
+
+export type UsageTotals = {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** 応答を見て確定した額 */
+  costUsd: number;
+  /** 応答を見ないまま終わった要求の、見込みの額 */
+  reservedUsd: number;
+  /** 最後に応答したモデル */
+  model: string | null;
+  turns: number;
+};
+
+/** 道具の中で別に呼んだモデルの分 */
+export type UsageNumbers = {
+  model: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  costUsd: number;
+};
+
+export type TraceCall = { name: string; input: unknown; result: string };
+
+export type AskResult<S extends Shape> = {
+  status: "ok" | "error" | "capped";
+  answer: string | null;
+  error: string | null;
+  runId: string;
+  /** 新しい pi の会話で始めた */
+  renewed: boolean;
+  usage: UsageTotals;
+  calls: TraceCall[];
+  /** 道具が断った回数 */
+  refused: number;
+  /** 上のモデルでやり直した回はそのモデル */
+  retriedWith?: string;
+  extra: S["extra"] | null;
+};
+
+/** 呼ぶ側が持つ口。RuntimeCore も Durable Object の stub もこの形 */
+export type Asker<S extends Shape> = { ask(input: AskInput<S>): Promise<AskResult<S>> };
+
+/** result が無い running は、この実体が持っていない回（落ちる前に始まり、まだ取り直していない） */
+export type Started<S extends Shape> =
+  | { state: "conflict" }
+  | { state: "done"; result: AskResult<S> }
+  /** 締めたあと、答えを残す時間が過ぎた */
+  | { state: "expired"; runId: string }
+  | { state: "running"; runId: string; result: Promise<AskResult<S>> | undefined }
+  | { state: "new"; result: Promise<AskResult<S>> };
+
+/** 1回の聞き取り。道具・検査・上限の判定に渡る */
+export type Run<S extends Shape> = {
+  readonly requestId: string;
+  readonly runId: string;
+  readonly conversationId: string;
+  readonly kind: S["kind"];
+  readonly context: S["context"];
+  readonly attempt: number;
+  /** 回を始めた時刻 */
+  readonly now: number;
+  readonly notes: S["notes"];
+  /** この試行で終わった道具。再開でも戻る */
+  readonly calls: readonly TraceCall[];
+};
+
+export type ToolScope<S extends Shape> = Run<S> & {
+  readonly callId: string;
+  /** 書いた。この回はもう上のモデルでやり直さない */
+  markWrote(): void;
+  /** 道具の中で使った分を、この回に足す。往復に数えず、最後のモデルも替えない */
+  addUsage(usage: UsageNumbers): Promise<void>;
+};
+
+export type ToolContent =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+export type AgentTool<S extends Shape> = {
+  description: string;
+  inputSchema: z.ZodType;
+  /** 読むだけの道具。落ちたあとに走り直してよい */
+  replay: boolean;
+  executionMode?: "sequential";
+  /** 入力の検証・段・枠の判定もこの中でする。断りは {"refused": 理由} の文字列で返す */
+  run(input: unknown, scope: ToolScope<S>): Promise<string | ToolContent[]>;
+};
+
+export type Limits = {
+  maxTurns: number;
+  /** この回の上限（ドル）。null は無し */
+  capUsd: number | null;
+  /** 始めてからこれを過ぎたら、次の要求を出さない。null は無し */
+  deadlineMs: number | null;
+};
+
+export type Block = { status: "capped" | "error"; message: string };
+
+export type Spend<S extends Shape> = {
+  /** 呼ばせない理由。run があるのは回の始めだけで、要求ごとの判定では無い。口が無ければ判定しない */
+  block?(run?: Run<S>): Promise<Block | null>;
+  roomForRetry(run: Run<S>, usage: UsageTotals): Promise<boolean>;
+};
+
+export type StopReason = "turns" | "cap" | "late" | "spend";
+
+export type Answer = { text: string; stopReason: string };
+
+/** pi の回がどう終わったか */
+export type End =
+  | { kind: "answer"; answer: Answer }
+  | { kind: "stopped"; reason: StopReason; message: string | null }
+  | {
+      kind: "failed";
+      status: string;
+      reason: string | null;
+      detail: string | null;
+      /** 直近の応答の失敗の文。断りもここに来る。再開した回には無い */
+      modelError: string | null;
+    };
+
+export type Verdict<S extends Shape> = {
+  status: "ok" | "error";
+  answer: string | null;
+  error: string | null;
+  /** 上のモデルでやり直したい失敗 */
+  retry: boolean;
+  /** 差し替えたなど、次の問いに続けない会話 */
+  discard: boolean;
+  /** turn に答えと一緒に残す印 */
+  flags?: string[];
+  extra: S["extra"];
+};
+
+export type RetryBlock = "off" | "wrote" | "late" | "cap" | "resumed";
+
+/** どこまでやって締めるか */
+export type Closing<S extends Shape> = {
+  retried: boolean;
+  /** やり直したかったが、やり直さなかった理由 */
+  blocked: RetryBlock | null;
+  /** やり直す前の判定。やり直しの途中で落ちた回には無い */
+  first: Verdict<S> | null;
+  recovered: boolean;
+};
+
+export type GateRun<S extends Shape> = Run<S> & {
+  /** 書き直しの要求をもう1回出してよいか（往復・額・時間の上限） */
+  mayContinue(): Promise<boolean>;
+};
+
+/** 最終の答えの検査。状態は state() の JSON だけに持つ */
+export interface Gate<S extends Shape> {
+  /** 答えが出るたびに呼ばれる。文を返すと、続きを書かせる */
+  review(answer: Answer): Promise<string | undefined>;
+  /** 締めるとき、成功でも失敗でも1回呼ばれる。再開では review なしで呼ばれることがある */
+  verdict(end: End): Promise<Verdict<S>>;
+  /** やり直さないと決まったあとの最後の手直し */
+  conclude?(verdict: Verdict<S>, closing: Closing<S>): Promise<Verdict<S>>;
+  state(): S["gateState"];
+}
+
+export type Settled<S extends Shape> = {
+  runId: string;
+  kind: S["kind"];
+  context: S["context"];
+  status: AskResult<S>["status"];
+  error: string | null;
+  usage: UsageTotals;
+  startedAt: number;
+  retriedWith?: string;
+};
+
+export type ModelOptions = {
+  apiKey: string;
+  defaultModel: string;
+  /** モデルごとの出力の上限の既定 */
+  outputCaps: Record<string, number>;
+  /** AskInput.maxTokens に渡してよい値 */
+  customCaps: number[];
+};
+
+/** アプリが渡すもの */
+export type App<S extends Shape> = {
+  models: ModelOptions;
+  tools: Record<string, AgentTool<S>>;
+  limits(kind: S["kind"]): Limits;
+  gate(spec: S["gateSpec"] | null, run: GateRun<S>, state: S["gateState"] | null): Gate<S>;
+  spend: Spend<S>;
+  /** 締めた回ごとに、少なくとも1回届く。runId で何度来ても同じ結果になるように書く */
+  onSettled?(settled: Settled<S>): Promise<void>;
+  /** agent.run_done のログに足す欄 */
+  logFields?(result: AskResult<S>): Record<string, string | number | boolean>;
+  /** 問いと答えを turn に残し、回の結果も残す。false なら結果は1時間で消す */
+  keepTurns: boolean;
+  /** 送る前に、かかりうる額を見込みの行で足しておく */
+  reserve: boolean;
+  compaction: boolean;
+};

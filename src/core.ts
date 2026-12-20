@@ -1,0 +1,742 @@
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import {
+  AssistantEntry,
+  type Conversation,
+  type ConversationId,
+  Harness,
+  type SettledSubmissionRecord,
+  type Storage,
+  type Submission,
+  type SubmissionId,
+  type ToolRegistration,
+  type Wake,
+} from "@earendil-works/pi-durable";
+import type { RunLedger, RunRow } from "./ledger.ts";
+import { log, reasonOf } from "./log.ts";
+import { Metering } from "./metering.ts";
+import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
+import { monthOf, monthPrefix } from "./prefix.ts";
+import { buildRegistry } from "./registry.ts";
+import { answerOf, LiveRun, refusedCount, type Stop } from "./run.ts";
+import type {
+  App,
+  AskInput,
+  AskResult,
+  Closing,
+  End,
+  RetryBlock,
+  Shape,
+  Started,
+  Verdict,
+} from "./types.ts";
+import { totalsOf } from "./usage.ts";
+
+export type CoreOptions<S extends Shape> = {
+  app: App<S>;
+  ledger: RunLedger;
+  openStorage: (prefix: string) => Promise<Storage>;
+  now?: () => number;
+  /** 回が始まった・終わった。Durable Object はここでアラームを置き直す */
+  onActivity?: () => Promise<void>;
+  /** pi が次に起こしてほしい時が変わった（HarnessOptions.onWake） */
+  onWake?: (wake: Wake) => void;
+  /** 月が替わって開き直した */
+  onRotate?: () => Promise<void>;
+  /** 渡したあとの回を待てなくなった（保存の失敗で Harness が閉じたなど）。開き直せば続きから締まる */
+  onBroken?: (cause: unknown) => void;
+};
+
+/** 会話の形。明示された値だけから作る。式を変えると、使っているアプリの会話がすべて切れる */
+export async function shapeOf(
+  a: Pick<
+    AskInput<Shape>,
+    "instructions" | "toolNames" | "model" | "thinkingLevel" | "maxTokens"
+  >,
+  defaultModel: string,
+): Promise<string> {
+  const text = JSON.stringify([
+    a.instructions,
+    a.toolNames,
+    a.model ?? defaultModel,
+    ...(a.thinkingLevel || a.maxTokens ? [a.thinkingLevel, a.maxTokens] : []),
+  ]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const THINKING = "medium" as const;
+const MAX_RETRIES = 2;
+const STALE_MS = 30 * 60_000;
+const RETRY_ATTEMPT = 2;
+const NOTIFY_WAIT_MS = 60_000;
+
+export const INTERRUPTED = "途中で止まりました";
+export const NOT_STARTED = "始められませんでした";
+
+/** pi に渡したあとの失敗。続きは開き直して締める */
+class AfterSubmit extends Error {
+  constructor(cause: unknown) {
+    super("after submit", { cause });
+  }
+}
+
+type Resumable<S extends Shape> = {
+  row: RunRow;
+  run: LiveRun<S>;
+  conv: Conversation;
+  submission: Submission;
+};
+
+type Attempt<S extends Shape> = { run: LiveRun<S>; verdict: Verdict<S>; renewed: boolean };
+
+export class RuntimeCore<S extends Shape> {
+  #harness!: Harness;
+  #prefix: string;
+  #inflight = 0;
+  #rotating: Promise<void> | undefined;
+  #opened = false;
+  #closed = false;
+  #recovered: Resumable<S>[] = [];
+  #abandoned: Conversation[] = [];
+  readonly #o: CoreOptions<S>;
+  readonly #lines = new Map<string, Promise<void>>();
+  readonly #live = new Map<string, Promise<AskResult<S>>>();
+  readonly #runs = new Map<number, LiveRun<S>>();
+  readonly #metering: Metering<S>;
+  readonly #models: ReturnType<typeof runtimeModels>;
+  readonly #tools: Record<string, ToolRegistration>;
+  readonly #registry: ReturnType<typeof buildRegistry>["registry"];
+
+  private constructor(o: CoreOptions<S>) {
+    this.#o = o;
+    this.#prefix = monthPrefix(this.#now());
+    this.#metering = new Metering<S>(o.ledger, {
+      spend: o.app.spend,
+      reserve: o.app.reserve,
+      now: () => this.#now(),
+    });
+    this.#models = runtimeModels(o.app.models, () => this.#metering.allow());
+    const built = buildRegistry<S>(o.app.tools, {
+      runs: this.#runs,
+      ledger: o.ledger,
+      metering: this.#metering,
+      stop: (id, run) => void this.#stopRun(id, run),
+    });
+    this.#registry = built.registry;
+    this.#tools = built.tools;
+  }
+
+  static async open<S extends Shape>(o: CoreOptions<S>): Promise<RuntimeCore<S>> {
+    const core = new RuntimeCore<S>(o);
+    await core.#openHarness(core.#prefix);
+    await core.#recover();
+    core.#opened = true;
+    return core;
+  }
+
+  get prefix(): string {
+    return this.#prefix;
+  }
+
+  get inflight(): number {
+    return this.#inflight;
+  }
+
+  #now(): number {
+    return (this.#o.now ?? Date.now)();
+  }
+
+  async #openHarness(prefix: string): Promise<void> {
+    const { onWake, app } = this.#o;
+    this.#harness = await Harness.open(
+      await this.#o.openStorage(prefix),
+      {
+        models: this.#models,
+        registry: this.#registry,
+        settings: {
+          retry: { maxRetries: MAX_RETRIES },
+          ...(app.compaction ? {} : { compaction: { enabled: false } }),
+        },
+        ...(onWake ? { onWake } : {}),
+      },
+      ctx,
+    );
+    this.#prefix = prefix;
+  }
+
+  resume(): void {
+    for (const conv of this.#abandoned.splice(0)) this.#abort(conv);
+    this.#harness.resume();
+    for (const r of this.#recovered.splice(0)) this.#resumeRun(r);
+  }
+
+  /** 回の途中は pi に渡す前から実行中。開き直しの途中は閉じた Harness に聞けないので実行中として扱う */
+  wake(): Wake {
+    if (this.#rotating) return { active: true };
+    const w = this.#harness.wake();
+    return this.#inflight > 0 ? { ...w, active: true } : w;
+  }
+
+  /** 走っている回は締めずに手を離す。開き直せば続きから締まる */
+  async close(): Promise<void> {
+    this.#closed = true;
+    await this.#harness.close(ctx);
+    await Promise.all(this.#lines.values());
+  }
+
+  async #rotate(now: number): Promise<void> {
+    if (this.#rotating) return this.#rotating;
+    const prefix = monthPrefix(now);
+    if (prefix === this.#prefix || this.#inflight > 1) return;
+    this.#rotating = this.#reopen(prefix).finally(() => {
+      this.#rotating = undefined;
+    });
+    return this.#rotating;
+  }
+
+  async #reopen(prefix: string): Promise<void> {
+    await this.#harness.close(ctx);
+    await this.#openHarness(prefix);
+    await this.#o.onRotate?.();
+  }
+
+  async #conversation(
+    a: AskInput<S>,
+    now: number,
+  ): Promise<{ conv: Conversation; fresh: boolean }> {
+    const { ledger, app } = this.#o;
+    const { defaultModel, customCaps } = app.models;
+    const row = await ledger.conversation(a.conversationId);
+    const shape = await shapeOf(a, defaultModel);
+    if (row && row.prefix === this.#prefix && row.shape === shape) {
+      const conv = await this.#harness.conversation(row.piId as ConversationId, ctx);
+      if (conv) {
+        await ledger.putConversation({ ...row, lastAt: now });
+        return { conv, fresh: false };
+      }
+    }
+    const conv = await this.#harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: {
+          model: {
+            provider: providerFor(a.maxTokens, customCaps),
+            modelId: a.model ?? defaultModel,
+          },
+          tools: a.toolNames.flatMap((n) => (this.#tools[n] ? [this.#tools[n]] : [])),
+          instructions: a.instructions,
+          thinkingLevel: a.thinkingLevel ?? THINKING,
+        },
+      },
+      ctx,
+    );
+    if (!a.once) {
+      await ledger.putConversation({
+        id: a.conversationId,
+        piId: conv.id,
+        prefix: this.#prefix,
+        shape,
+        lastAt: now,
+      });
+    }
+    return { conv, fresh: true };
+  }
+
+  async ask(a: AskInput<S>): Promise<AskResult<S>> {
+    const s = await this.start(a);
+    switch (s.state) {
+      case "conflict":
+        throw new Error("同じ番号か会話が、別の問いに使われています");
+      case "expired":
+        throw new Error("この回の答えは、もう残していません");
+      case "done":
+        return s.result;
+      default:
+        if (!s.result) throw new Error(INTERRUPTED);
+        return s.result;
+    }
+  }
+
+  /** 始める。同じ requestId の2回目は、回を増やさず前の回を返す */
+  async start(a: AskInput<S>): Promise<Started<S>> {
+    if (this.#closed) throw new Error("閉じています");
+    const runId = a.runId ?? crypto.randomUUID();
+    const now = a.now ?? this.#now();
+    const claim = await this.#o.ledger.claim({
+      requestId: a.requestId,
+      convKey: a.conversationId,
+      kind: a.kind,
+      runId,
+      now,
+      context: a.context,
+      notes: a.notes,
+      once: a.once === true,
+    });
+    if (claim.state === "conflict") return claim;
+    if (claim.state === "exists") {
+      const { row } = claim;
+      if (row.status === "running") {
+        return { state: "running", runId: row.run_id, result: this.#live.get(a.requestId) };
+      }
+      if (row.result_json === null) return { state: "expired", runId: row.run_id };
+      return { state: "done", result: JSON.parse(row.result_json) as AskResult<S> };
+    }
+    const result = this.#enqueue(a.conversationId, a.requestId, () => this.#run(a, now, runId));
+    return { state: "new", result };
+  }
+
+  /** 同じ会話の回は1本の列にする。範囲の上書きと、会話の二重作成を防ぐ */
+  #enqueue(
+    conversationId: string,
+    requestId: string,
+    work: () => Promise<AskResult<S>>,
+  ): Promise<AskResult<S>> {
+    const prev = this.#lines.get(conversationId) ?? Promise.resolve();
+    const result = prev.then(work);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#lines.set(conversationId, tail);
+    this.#live.set(requestId, result);
+    void tail.then(() => {
+      if (this.#lines.get(conversationId) === tail) this.#lines.delete(conversationId);
+      this.#live.delete(requestId);
+    });
+    return result;
+  }
+
+  async #run(a: AskInput<S>, now: number, runId: string): Promise<AskResult<S>> {
+    let submitted = false;
+    this.#inflight++;
+    try {
+      if (this.#closed) throw new Error("閉じています");
+      await this.#rotate(now);
+      await this.#o.onActivity?.();
+      const blocked = await this.#o.app.spend.block?.(this.#liveRun(a, now, runId, 1));
+      if (blocked) {
+        return await this.#finish(a.requestId, {
+          ...emptyResult<S>(runId),
+          status: blocked.status,
+          error: blocked.message,
+        });
+      }
+      const first = await this.#attempt(a, this.#liveRun(a, now, runId, 1));
+      if (!first) return await this.#closedResult(a.requestId, runId);
+      submitted = true;
+      const { retry } = a;
+      const block = first.verdict.retry ? await this.#retryBlock(a, first.run) : null;
+      if (!first.verdict.retry || block !== null || !retry) {
+        return await this.#conclude(first, {
+          retried: false,
+          blocked: block,
+          first: null,
+          recovered: false,
+        });
+      }
+      log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.error) });
+      await this.#o.ledger.deleteConversation(a.conversationId);
+      const second = await this.#attempt(
+        { ...a, ...retry },
+        this.#liveRun(a, now, runId, RETRY_ATTEMPT),
+      );
+      if (!second) return await this.#closedResult(a.requestId, runId);
+      return await this.#conclude(
+        second,
+        { retried: true, blocked: null, first: first.verdict, recovered: false },
+        retry.model,
+      );
+    } catch (cause) {
+      const reason = cause instanceof AfterSubmit ? cause.cause : cause;
+      if (this.#closed) throw reason;
+      if (submitted || cause instanceof AfterSubmit) {
+        this.#o.onBroken?.(reason);
+        throw reason;
+      }
+      log("agent.run_failed", { runId, reason: reasonOf(cause) });
+      return await this.#finish(a.requestId, { ...emptyResult<S>(runId), error: NOT_STARTED });
+    } finally {
+      await this.#leave();
+    }
+  }
+
+  async #leave(): Promise<void> {
+    this.#inflight--;
+    if (!this.#closed) await this.#o.onActivity?.();
+  }
+
+  #liveRun(a: AskInput<S>, now: number, runId: string, attempt: number): LiveRun<S> {
+    return new LiveRun<S>({
+      requestId: a.requestId,
+      runId,
+      conversationId: a.conversationId,
+      kind: a.kind,
+      context: a.context,
+      attempt,
+      now,
+      notes: structuredClone(a.notes),
+      limits: this.#o.app.limits(a.kind),
+    });
+  }
+
+  /** 1回の試行。先に締められていた回（長く動かず止めた回）なら undefined */
+  async #attempt(a: AskInput<S>, run: LiveRun<S>): Promise<Attempt<S> | undefined> {
+    const { ledger, app } = this.#o;
+    const { conv, fresh } = await this.#conversation(a, run.now);
+    const history = fresh ? await historyOf(a) : undefined;
+    const begun =
+      run.attempt === RETRY_ATTEMPT
+        ? await ledger.beginRetry(a.requestId, {
+            piConv: conv.id,
+            attempt: run.attempt,
+            notes: run.notes,
+            model: a.model ?? app.models.defaultModel,
+          })
+        : await ledger.begin(a.requestId, {
+            piConv: conv.id,
+            month: monthOf(this.#prefix),
+            convKey: a.conversationId,
+            text: a.once || !app.keepTurns ? null : a.text,
+            gate: a.gate ?? null,
+            now: run.now,
+          });
+    if (!begun) return undefined;
+    this.#enter(conv, run, a.gate ?? null, null);
+    try {
+      const content = [history, a.preface, a.text].filter(Boolean).join("\n\n");
+      const submission = await conv.submit({ type: "input", content, requestId: a.requestId }, ctx);
+      try {
+        await ledger.submitted(a.requestId, submission.id);
+        return { run, verdict: await this.#await(conv, submission, run), renewed: fresh };
+      } catch (cause) {
+        throw new AfterSubmit(cause);
+      }
+    } finally {
+      this.#exit(conv);
+    }
+  }
+
+  async #retryBlock(a: AskInput<S>, run: LiveRun<S>): Promise<RetryBlock | null> {
+    if (!a.retry) return "off";
+    if (run.wrote) return "wrote";
+    if (run.late(this.#now())) return "late";
+    const usage = await this.#metering.usageOf(run.runId);
+    return (await this.#o.app.spend.roomForRetry(run, usage)) ? null : "cap";
+  }
+
+  /** 道具とフックが、この会話からこの回を引けるようにする */
+  #enter(
+    conv: Conversation,
+    run: LiveRun<S>,
+    spec: S["gateSpec"] | null,
+    state: S["gateState"] | null,
+  ): void {
+    const gateRun = {
+      requestId: run.requestId,
+      runId: run.runId,
+      conversationId: run.conversationId,
+      kind: run.kind,
+      context: run.context,
+      attempt: run.attempt,
+      now: run.now,
+      notes: run.notes,
+      get calls() {
+        return run.calls;
+      },
+      mayContinue: async () =>
+        run.stopped === null &&
+        run.responses < run.limits.maxTurns &&
+        (await this.#metering.stopReason(run)) === null,
+    };
+    run.gate = this.#o.app.gate(spec, gateRun, state);
+    this.#runs.set(conv.id, run);
+  }
+
+  #exit(conv: Conversation): void {
+    this.#runs.delete(conv.id);
+    this.#metering.release(conv.id);
+  }
+
+  async #stopRun(conversationId: number, run: LiveRun<S>): Promise<void> {
+    try {
+      const conv = await this.#harness.conversation(conversationId as ConversationId, ctx);
+      await conv?.abort(ctx);
+    } catch (cause) {
+      log("agent.abort_failed", { runId: run.runId, reason: reasonOf(cause) });
+    }
+  }
+
+  #abort(conv: Conversation): void {
+    conv.abort(ctx).catch((cause) => log("agent.abort_failed", { reason: reasonOf(cause) }));
+  }
+
+  async #await(
+    conv: Conversation,
+    submission: Submission,
+    run: LiveRun<S>,
+  ): Promise<Verdict<S>> {
+    const end = await this.#endOf(conv, await submission.wait(ctx), run);
+    const verdict = await run.gate.verdict(end);
+    await this.#o.ledger.saveGate(run.requestId, run.gate.state());
+    return verdict;
+  }
+
+  async #endOf(
+    conv: Conversation,
+    settled: SettledSubmissionRecord,
+    run: LiveRun<S>,
+  ): Promise<End> {
+    if (run.stopped !== null) return stopped(run.stopped);
+    if (settled.status === "done" && settled.type === "input") {
+      const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), ctx);
+      return { kind: "answer", answer: answerOf(entry?.model?.[0]) };
+    }
+    if (run.modelError !== null && KEY_READ_FAILED.test(run.modelError)) {
+      const blocked = await this.#o.app.spend.block?.();
+      if (blocked) return stopped({ reason: "spend", message: blocked.message });
+    }
+    return {
+      kind: "failed",
+      status: settled.status,
+      reason: "reason" in settled && settled.reason ? String(settled.reason) : null,
+      detail: "detail" in settled && settled.detail ? String(settled.detail) : null,
+      modelError: run.modelError,
+    };
+  }
+
+  /** 締める。始めた回も、落ちたあとに取り直した回もここを通る */
+  async #conclude(
+    { run, verdict, renewed }: Attempt<S>,
+    closing: Closing<S>,
+    retriedWith?: string,
+  ): Promise<AskResult<S>> {
+    const last = (await run.gate.conclude?.(verdict, closing)) ?? verdict;
+    if (last.status !== "ok" || last.discard) {
+      await this.#o.ledger.deleteConversation(run.conversationId);
+    }
+    const { calls } = run;
+    return this.#finish(
+      run.requestId,
+      {
+        ...emptyResult<S>(run.runId),
+        status: last.status,
+        answer: last.answer,
+        error: last.error,
+        renewed: renewed || closing.retried,
+        calls,
+        refused: refusedCount(calls),
+        ...(retriedWith === undefined ? {} : { retriedWith }),
+        extra: last.extra,
+      },
+      last.flags,
+    );
+  }
+
+  /** 先に締められていた回（長く動かず止めた回）は、その結果を返す */
+  async #finish(
+    requestId: string,
+    a: AskResult<S>,
+    flags: string[] = [],
+  ): Promise<AskResult<S>> {
+    const { ledger, app } = this.#o;
+    const result = { ...a, usage: await this.#metering.usageOf(a.runId) };
+    const now = this.#now();
+    const wrote = await ledger.finish(requestId, {
+      status: result.status === "error" ? "error" : "done",
+      result,
+      now,
+      answer:
+        app.keepTurns && result.status === "ok" && result.answer !== null
+          ? { text: result.answer, flags }
+          : null,
+      notifyDue: app.onSettled ? now + NOTIFY_WAIT_MS : null,
+    });
+    if (!wrote) return this.#closedResult(requestId, a.runId, result);
+    const row = await ledger.run(requestId);
+    // 問い・答え・題は残さない。追うのに要る印と数だけ
+    log("agent.run_done", {
+      runId: result.runId,
+      kind: row?.kind ?? "unknown",
+      status: result.status,
+      ms: row ? now - row.started_at : -1,
+      usd: result.usage.costUsd,
+      calls: result.calls.map((c) => c.name).join(","),
+      refused: result.refused,
+      ...app.logFields?.(result),
+    });
+    // 開く途中は外を呼ばない。次のアラームで届ける
+    if (row && this.#opened) await this.#deliver(row);
+    return result;
+  }
+
+  async #closedResult(
+    requestId: string,
+    runId: string,
+    fallback: AskResult<S> = { ...emptyResult<S>(runId), error: INTERRUPTED },
+  ): Promise<AskResult<S>> {
+    const first = (await this.#o.ledger.run(requestId))?.result_json;
+    return first ? (JSON.parse(first) as AskResult<S>) : fallback;
+  }
+
+  async #deliver(row: RunRow): Promise<void> {
+    const { ledger, app } = this.#o;
+    if (this.#closed || !app.onSettled || row.result_json === null) return;
+    const result = JSON.parse(row.result_json) as AskResult<S>;
+    try {
+      await app.onSettled({
+        runId: row.run_id,
+        kind: row.kind,
+        context: JSON.parse(row.context_json ?? "{}") as S["context"],
+        status: result.status,
+        error: result.error,
+        usage: totalsOf(await ledger.usageOf(row.run_id)),
+        startedAt: row.started_at,
+        ...(result.retriedWith === undefined ? {} : { retriedWith: result.retriedWith }),
+      });
+      if (!this.#closed) await ledger.settled(row);
+    } catch (cause) {
+      if (this.#closed) return;
+      log("agent.settle_failed", { runId: row.run_id, reason: reasonOf(cause) });
+      await ledger.postpone(row, this.#now());
+    }
+  }
+
+  /** まだ届いていない確定の通知を送り直し、期限の過ぎた結果を消す */
+  async tidy(): Promise<void> {
+    const { ledger, app } = this.#o;
+    const now = this.#now();
+    for (const row of await ledger.unsettled(now)) {
+      if (this.#closed) return;
+      await this.#deliver(row);
+    }
+    if (!app.keepTurns && !this.#closed) await ledger.dropResults(now);
+  }
+
+  /** 落ちる前の回を取り直す。pi を走らせる前に範囲を作り直し、道具・使用量・上限・検査が続きでも働くようにする */
+  async #recover(): Promise<void> {
+    const { ledger, app } = this.#o;
+    const now = this.#now();
+    for (const row of await ledger.running()) {
+      const found = await this.#find(row);
+      if (!found || row.started_at < now - STALE_MS) {
+        await this.#interrupt(row);
+        if (found) this.#abandoned.push(found.conv);
+        continue;
+      }
+      const run = new LiveRun<S>({
+        requestId: row.request_id,
+        runId: row.run_id,
+        conversationId: row.conv_key,
+        kind: row.kind,
+        context: JSON.parse(row.context_json ?? "{}") as S["context"],
+        attempt: row.attempt,
+        now: row.started_at,
+        notes: (row.notes_json === null
+          ? { left: row.budget_left }
+          : JSON.parse(row.notes_json)) as S["notes"],
+        limits: app.limits(row.kind),
+      });
+      run.responses = row.responses;
+      for (const { callId, ...call } of await ledger.callsOf(row.run_id)) run.record(callId, call);
+      this.#enter(
+        found.conv,
+        run,
+        row.gate_json === null ? null : (JSON.parse(row.gate_json) as S["gateSpec"]),
+        row.gate_state === null ? null : (JSON.parse(row.gate_state) as S["gateState"]),
+      );
+      if (!found.settled) {
+        if (run.responses >= run.limits.maxTurns) run.stopped = { reason: "turns", message: null };
+        else if (await this.#metering.overCap(run)) run.stopped = { reason: "cap", message: null };
+        if (run.stopped !== null) this.#abandoned.push(found.conv);
+      }
+      this.#recovered.push({ row, run, conv: found.conv, submission: found.submission });
+      log("agent.run_recovered", { runId: row.run_id, kind: row.kind });
+    }
+  }
+
+  async #find(
+    row: RunRow,
+  ): Promise<{ conv: Conversation; submission: Submission; settled: boolean } | undefined> {
+    if (row.pi_conv === null || row.month !== monthOf(this.#prefix)) return undefined;
+    const conv = await this.#harness.conversation(row.pi_conv as ConversationId, ctx);
+    if (!conv) return undefined;
+    // submit のあと id を控える前に落ちていることがある
+    const id =
+      row.submission_id ??
+      (await conv.commit((tx) => tx.submissionByRequest(conv.id, row.request_id), ctx))?.id;
+    if (id === undefined) return undefined;
+    const submission = await this.#harness.submission(id as SubmissionId, ctx);
+    if (!submission) return undefined;
+    const { status } = await submission.status(ctx);
+    return { conv, submission, settled: status === "done" || status === "unanswered" };
+  }
+
+  #resumeRun({ row, run, conv, submission }: Resumable<S>): void {
+    this.#inflight++;
+    const result = this.#enqueue(row.conv_key, row.request_id, async () => {
+      try {
+        const verdict = await this.#await(conv, submission, run);
+        const retried = row.attempt === RETRY_ATTEMPT;
+        return await this.#conclude(
+          { run, verdict, renewed: false },
+          {
+            retried,
+            blocked: verdict.retry && !retried ? "resumed" : null,
+            first: null,
+            recovered: true,
+          },
+          row.retry_model ?? undefined,
+        );
+      } catch (cause) {
+        if (!this.#closed) this.#o.onBroken?.(cause);
+        throw cause;
+      } finally {
+        this.#exit(conv);
+        await this.#leave();
+      }
+    });
+    result.catch((cause) => log("agent.recover_failed", { reason: reasonOf(cause) }));
+  }
+
+  async #interrupt(row: RunRow): Promise<void> {
+    await this.#o.ledger.deleteConversation(row.conv_key);
+    const calls = (await this.#o.ledger.callsOf(row.run_id)).map(({ callId: _, ...c }) => c);
+    await this.#finish(row.request_id, {
+      ...emptyResult<S>(row.run_id),
+      error: INTERRUPTED,
+      calls,
+      refused: refusedCount(calls),
+    });
+    log("agent.run_interrupted", { runId: row.run_id, kind: row.kind });
+  }
+
+  /** 30分たっても終わらない回を止める */
+  async expire(): Promise<void> {
+    const limit = this.#now() - STALE_MS;
+    for (const row of await this.#o.ledger.running()) {
+      if (row.started_at >= limit) continue;
+      await this.#interrupt(row);
+      const found = await this.#find(row);
+      if (found) this.#abort(found.conv);
+    }
+  }
+}
+
+const stopped = (s: Stop): End => ({ kind: "stopped", ...s });
+
+const historyOf = <S extends Shape>(a: AskInput<S>) =>
+  typeof a.history === "function" ? a.history() : a.history;
+
+function emptyResult<S extends Shape>(runId: string): AskResult<S> {
+  return {
+    status: "error",
+    answer: null,
+    error: null,
+    runId,
+    renewed: false,
+    usage: totalsOf([]),
+    calls: [],
+    refused: 0,
+    extra: null,
+  };
+}

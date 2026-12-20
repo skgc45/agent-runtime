@@ -1,0 +1,78 @@
+import type {
+  Answer,
+  Gate,
+  Limits,
+  Run,
+  Shape,
+  StopReason,
+  TraceCall,
+} from "./types.ts";
+
+export type Stop = { reason: StopReason; message: string | null };
+
+/** 走っている1回の試行。道具とフックは pi の会話IDで引く */
+export class LiveRun<S extends Shape> implements Run<S> {
+  readonly requestId: string;
+  readonly runId: string;
+  readonly conversationId: string;
+  readonly kind: S["kind"];
+  readonly context: S["context"];
+  readonly attempt: number;
+  readonly now: number;
+  readonly notes: S["notes"];
+  readonly limits: Limits;
+  gate!: Gate<S>;
+  responses = 0;
+  wrote = false;
+  stopped: Stop | null = null;
+  modelError: string | null = null;
+  readonly #calls = new Map<string, TraceCall>();
+
+  constructor(o: Omit<Run<S>, "calls"> & { limits: Limits }) {
+    this.requestId = o.requestId;
+    this.runId = o.runId;
+    this.conversationId = o.conversationId;
+    this.kind = o.kind;
+    this.context = o.context;
+    this.attempt = o.attempt;
+    this.now = o.now;
+    this.notes = o.notes;
+    this.limits = o.limits;
+  }
+
+  get calls(): TraceCall[] {
+    return [...this.#calls.values()];
+  }
+
+  /** 落ちたあとに走り直した道具は、同じ callId で置き換わる */
+  record(callId: string, call: TraceCall): void {
+    this.#calls.set(callId, call);
+  }
+
+  late(now: number): boolean {
+    const { deadlineMs } = this.limits;
+    return deadlineMs !== null && now >= this.now + deadlineMs;
+  }
+}
+
+type Message = {
+  role?: string;
+  content: string | readonly { type: string; text?: string }[];
+  stopReason?: string;
+};
+
+function messageText(message: Message): string {
+  if (typeof message.content === "string") return message.content.trim();
+  return message.content
+    .flatMap((c) => (c.type === "text" && c.text ? [c.text] : []))
+    .join("")
+    .trim();
+}
+
+export const answerOf = (message: Message | undefined): Answer =>
+  message?.role === "assistant"
+    ? { text: messageText(message), stopReason: String(message.stopReason) }
+    : { text: "", stopReason: "missing" };
+
+export const refusedCount = (calls: TraceCall[]): number =>
+  calls.filter((c) => c.result.startsWith('{"refused"')).length;
