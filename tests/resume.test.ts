@@ -236,6 +236,55 @@ describe("落として開き直す", () => {
     expect((await host(app(), s).rt.ask(ask({ requestId: "r2" }))).answer).toBe("次");
   });
 
+  /** sql が n 件になった保存のあと、何も返らなくなる。そこで落ちた形になる */
+  const dieAfter = (s: Store, sql: string): Store => {
+    let dead = false;
+    return {
+      ...s,
+      storage: {
+        ...s.storage,
+        async transaction<T>(fn: () => Promise<T>): Promise<T> {
+          if (dead) return never;
+          const out = await s.storage.transaction(fn);
+          dead = s.rows(sql).length > 0;
+          return out;
+        },
+      },
+    };
+  };
+
+  it.each([
+    ["番号を控えた直後", "select 1 from rt_run"],
+    ["会話を控えた直後", "select 1 from rt_run where pi_conv is not null"],
+  ])("pi に渡す前（%s）に落ちた回は、聞き直すと最初から走る", async (_, sql) => {
+    const s = sqlStorage();
+    const fake = claude([says("はい")]);
+    drop(host(app(), dieAfter(s, sql)).rt.ask(ask()));
+    await vi.waitFor(() => expect(s.rows(sql)).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    const { rt } = host(app(), s);
+    await rt.alarm();
+    expect(s.rows("select status, unsent from rt_run")).toEqual([{ status: "error", unsent: 1 }]);
+    expect((await rt.ask(ask())).answer).toBe("はい");
+    expect((await rt.ask(ask())).answer).toBe("はい");
+    expect(fake.bodies).toHaveLength(1);
+    expect(s.rows("select role from turn order by seq")).toEqual([
+      { role: "user" },
+      { role: "assistant" },
+    ]);
+  });
+
+  it("モデルを呼んだあとで止めた回は、聞き直しても走らない", async () => {
+    const s = sqlStorage();
+    const fake = claude([]);
+    drop(host(app(), s).rt.ask(ask()));
+    await vi.waitFor(() => expect(fake.state.hung).toBe(1));
+    vi.setSystemTime(Date.now() + 31 * 60_000);
+    const { rt } = host(app(), s);
+    expect(await rt.ask(ask())).toMatchObject({ error: "途中で止まりました" });
+    expect(fake.state.hung).toBe(1);
+  });
+
   it("30分を過ぎた回は走らせず、使った分だけ知らせて締める", async () => {
     const s = sqlStorage();
     const told: Told[] = [];

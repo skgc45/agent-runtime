@@ -66,6 +66,7 @@ const ADDED: Record<string, Record<string, string>> = {
     once: "integer not null default 0",
     retry_model: "text",
     notify_due: "integer",
+    unsent: "integer not null default 0",
   },
   usage_event: { source: "text not null default 'model'" },
 };
@@ -98,6 +99,8 @@ export type RunRow = {
   once: number;
   retry_model: string | null;
   notify_due: number | null;
+  /** pi に渡す前に落ちた。モデルは呼ばれていないので、聞き直されたら最初から走る */
+  unsent: number;
 };
 
 export type Claim = { state: "new" } | { state: "conflict" } | { state: "exists"; row: RunRow };
@@ -191,10 +194,11 @@ export class RunLedger {
   }): Promise<Claim> {
     return this.#db.transaction(async (tx): Promise<Claim> => {
       const row = await tx.get<RunRow>("select * from rt_run where request_id = ?", a.requestId);
+      if (row && (row.conv_key !== a.convKey || row.kind !== a.kind)) return { state: "conflict" };
+      if (row && (row.unsent === 0 || row.status === "running")) return { state: "exists", row };
       if (row) {
-        return row.conv_key === a.convKey && row.kind === a.kind
-          ? { state: "exists", row }
-          : { state: "conflict" };
+        await tx.run("delete from turn where request_id = ?", a.requestId);
+        await tx.run("delete from rt_run where request_id = ?", a.requestId);
       }
       const other = await tx.get(
         "select 1 as hit from rt_run where conv_key = ? and kind <> ? limit 1",
@@ -288,6 +292,10 @@ export class RunLedger {
       JSON.stringify(state),
       requestId,
     );
+  }
+
+  markUnsent(requestId: string): Promise<void> {
+    return this.#db.run("update rt_run set unsent = 1 where request_id = ?", requestId);
   }
 
   submitted(requestId: string, submissionId: number): Promise<void> {

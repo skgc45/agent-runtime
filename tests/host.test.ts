@@ -1,3 +1,4 @@
+import { Harness } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { restoreBookmark, RuntimeHost, takeBookmark } from "../src/cloudflare.ts";
 import { type App, monthPrefix, nextExpiry } from "../src/index.ts";
@@ -23,6 +24,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -392,5 +394,55 @@ describe("アプリの口の例外", () => {
     const r = await rt.ask(ask({ retry: { model: UPPER } }));
     expect(r.status).toBe("error");
     expect(abort).not.toHaveBeenCalled();
+  });
+});
+
+describe("pi が受け取らない", () => {
+  it("その会話を捨て、次の回は新しい会話で始める", async () => {
+    claude([says("はい"), says("次")]);
+    const open = Harness.open.bind(Harness);
+    let refuse = false;
+    vi.spyOn(Harness, "open").mockImplementation(async (...a) => {
+      const harness = await open(...a);
+      const find = harness.conversation.bind(harness);
+      harness.conversation = async (...b) => {
+        const conv = await find(...b);
+        if (conv && refuse) conv.submit = () => Promise.reject(new Error("受け取れない"));
+        return conv;
+      };
+      return harness;
+    });
+    const { rt, s, abort } = host();
+    await rt.ask(ask());
+    refuse = true;
+    expect((await rt.ask(ask({ requestId: "r2" }))).error).toBe("始められませんでした");
+    expect(s.rows("select * from rt_conversation")).toEqual([]);
+    expect(await rt.ask(ask({ requestId: "r3" }))).toMatchObject({ answer: "次", renewed: true });
+    expect(abort).not.toHaveBeenCalled();
+  });
+
+  it("保存に1度失敗したら開き直し、聞き直すと最初から走る", async () => {
+    claude([says("はい")]);
+    const s = sqlStorage();
+    let failed = false;
+    const flaky: typeof s = {
+      ...s,
+      storage: {
+        ...s.storage,
+        async transaction<T>(fn: () => Promise<T>): Promise<T> {
+          if (!failed && s.rows("select 1 from rt_run where pi_conv is not null").length > 0) {
+            failed = true;
+            throw new Error("保存に失敗");
+          }
+          return s.storage.transaction(fn);
+        },
+      },
+    };
+    const { rt, abort } = host(app(), flaky);
+    await rt.ask(ask()).catch(() => {});
+    await rt.ask(ask({ requestId: "r2" })).catch(() => {});
+    expect(failed).toBe(true);
+    expect(abort).toHaveBeenCalled();
+    expect((await host(app(), s).rt.ask(ask({ requestId: "r2" }))).answer).toBe("はい");
   });
 });

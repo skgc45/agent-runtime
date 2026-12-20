@@ -4,6 +4,7 @@ import {
   type Conversation,
   type ConversationId,
   Harness,
+  SessionFailed,
   type SettledSubmissionRecord,
   type Storage,
   type Submission,
@@ -363,7 +364,8 @@ export class RuntimeCore<S extends Shape> {
     } catch (cause) {
       const reason = cause instanceof AfterSubmit ? cause.cause : cause;
       if (this.#closed) throw reason;
-      if (submitted || cause instanceof AfterSubmit) {
+      // SessionFailed のままでは、開き直すまでどの回も始められない
+      if (submitted || cause instanceof AfterSubmit || cause instanceof SessionFailed) {
         this.#o.onBroken?.(reason);
         throw reason;
       }
@@ -418,7 +420,13 @@ export class RuntimeCore<S extends Shape> {
     this.#enter(conv, run, a.gate ?? null, null);
     try {
       const content = [history, a.preface, a.text].filter(Boolean).join("\n\n");
-      const submission = await conv.submit({ type: "input", content, requestId: a.requestId }, ctx);
+      const submission = await conv
+        .submit({ type: "input", content, requestId: a.requestId }, ctx)
+        .catch(async (cause: unknown) => {
+          // 受け取れない会話を残すと、月が替わるまで同じ失敗が続く
+          if (!this.#closed) await ledger.deleteConversation(a.conversationId);
+          throw cause;
+        });
       try {
         await ledger.submitted(a.requestId, submission.id);
         return { run, verdict: await this.#await(conv, submission, run), renewed: fresh };
@@ -682,6 +690,11 @@ export class RuntimeCore<S extends Shape> {
     const now = this.#now();
     for (const row of await ledger.running()) {
       const found = await this.#find(row);
+      if (found === "unsent") {
+        await ledger.markUnsent(row.request_id);
+        await this.#interrupt(row);
+        continue;
+      }
       if (!found || row.started_at < now - STALE_MS) {
         await this.#interrupt(row);
         if (found) this.#abandoned.push(found.conv);
@@ -738,15 +751,19 @@ export class RuntimeCore<S extends Shape> {
 
   async #find(
     row: RunRow,
-  ): Promise<{ conv: Conversation; submission: Submission; settled: boolean } | undefined> {
-    if (row.pi_conv === null || row.month !== monthOf(this.#prefix)) return undefined;
+  ): Promise<
+    { conv: Conversation; submission: Submission; settled: boolean } | "unsent" | undefined
+  > {
+    const first = row.attempt !== RETRY_ATTEMPT;
+    if (row.pi_conv === null) return first ? "unsent" : undefined;
+    if (row.month !== monthOf(this.#prefix)) return undefined;
     const conv = await this.#harness.conversation(row.pi_conv as ConversationId, ctx);
     if (!conv) return undefined;
     // submit のあと id を控える前に落ちていることがある
     const id =
       row.submission_id ??
       (await conv.commit((tx) => tx.submissionByRequest(conv.id, row.request_id), ctx))?.id;
-    if (id === undefined) return undefined;
+    if (id === undefined) return first ? "unsent" : undefined;
     const submission = await this.#harness.submission(id as SubmissionId, ctx);
     if (!submission) return undefined;
     const { status } = await submission.status(ctx);
@@ -799,7 +816,7 @@ export class RuntimeCore<S extends Shape> {
       if (row.started_at >= limit) continue;
       await this.#interrupt(row);
       const found = await this.#find(row);
-      if (found) this.#abort(found.conv);
+      if (found && found !== "unsent") this.#abort(found.conv);
     }
   }
 }
