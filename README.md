@@ -1,0 +1,82 @@
+# agent-runtime
+
+Cloudflare の Durable Object の中で、言語モデルのエージェントを動かす小さなライブラリ。会話を保存し、途中で落ちた回を続きから締める。モデルとのやり取りと保存は [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) が受け持ち、その上の層だけを持つ。
+
+作者の2つのアプリのためのもので、ほかの使い方の口は用意していない。言葉の意味は [docs/glossary.md](docs/glossary.md)、こうした理由は [docs/adr/0001-library-over-pi-durable.md](docs/adr/0001-library-over-pi-durable.md)。
+
+## 受け持つもの
+
+- 会話の対応と、月ごとの表（3か月で消す）
+- 回の控えと再開。同じ番号（`requestId`）の聞き直しは、前の回に合流する
+- 往復・額・時間での停止、上のモデルでの1回だけのやり直し
+- 使用量の控えと、締めた回の通知（少なくとも1回届く）
+
+道具の中身・指示書・検査の中身・上限の金額・権限はアプリが渡す。
+
+## 入れる
+
+```sh
+npm install --ignore-scripts https://github.com/<owner>/agent-runtime/releases/download/v<版>/agent-runtime-<版>.tgz
+```
+
+版は Release の一覧で確かめる。`zod` と `@cloudflare/workers-types` は、使う側の版を使う。pi の4パッケージはこのライブラリが版を決めるので、アプリから直接入れない。
+
+## 使う
+
+Durable Object のクラスはアプリが持ち、`RuntimeHost` に渡す。
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import type { App } from "agent-runtime";
+import { RuntimeHost } from "agent-runtime/cloudflare";
+
+const app = (env: Env): App<MyShape> => ({
+  models: { apiKey: env.API_KEY, defaultModel: "…", outputCaps: {}, customCaps: [] },
+  tools: {
+    look: {
+      description: "畝を見る",
+      inputSchema: z.object({ id: z.string() }),
+      replay: true, // 読むだけなので、落ちたあとに走り直してよい
+      run: async (input, scope) => "…",
+    },
+  },
+  limits: () => ({ maxTurns: 8, capUsd: 0.5, deadlineMs: null }),
+  gate: (spec, run, state) => new MyGate(spec, run, state),
+  spend: { roomForRetry: async () => true },
+  keepTurns: false,
+  reserve: false,
+  compaction: true,
+});
+
+export class MyRuntime extends DurableObject<Env> {
+  readonly #host = new RuntimeHost<MyShape>(this.ctx, { app: () => app(this.env) });
+  ask(input: AskInput<MyShape>) { return this.#host.ask(input); }
+  alarm() { return this.#host.alarm(); }
+  destroy() { return this.#host.destroy(); }
+}
+```
+
+クラスは SQLite の Durable Object（`new_sqlite_classes`）にする。各欄の意味は `src/types.ts` の型に書いてある。守ること:
+
+- `context`・`notes`・関門の `state()` は DO に保存されるので、JSON にできる値だけにする。関数や接続は持たせない
+- 書く道具は `replay: false` にし、書いたら `scope.markWrote()` を呼ぶ。呼んだ回は、上のモデルでやり直さない
+- `onSettled` は同じ回で2度来ることがある。`runId` で何度来ても同じ結果になるように書く
+- `alarm` を渡し忘れると、落ちた回の再開も通知の送り直しも動かない
+
+入口は3つ。
+
+| 入口 | 中身 |
+|---|---|
+| `agent-runtime` | 型と中核（`RuntimeCore`）、Durable Object が落ち直したときの1回のやり直し（`runtimeAsker`） |
+| `agent-runtime/cloudflare` | `RuntimeHost` と、保存を前の時点に戻す口（`takeBookmark`・`restoreBookmark`） |
+| `agent-runtime/testing` | Node のテストと評価で使う保存と、会話の形の式（`shapeOf`）。Worker からは読まない |
+
+## 直す
+
+```sh
+npm ci --ignore-scripts
+npm run check   # 型・テスト・ビルド
+npm pack        # 配る tgz
+```
+
+`shapeOf` の式、`rt_` などの表の名前と列、ログの名前は、動いているアプリの保存と監視が頼っている。列は既定値つきで足すだけにし、式と名前は変えない。pi の版を上げると保存の形も上がり、前の版では開けなくなる。
