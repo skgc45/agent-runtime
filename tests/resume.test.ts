@@ -219,6 +219,23 @@ describe("落として開き直す", () => {
     expect(next.bodies[0]?.model).toBe(BASE);
   });
 
+  it("検査を作り直せない回があっても開け、その回だけ締める", async () => {
+    const s = sqlStorage();
+    const fake = claude([]);
+    drop(host(app(), s).rt.ask(ask({ gate: { forbid: "x" } })));
+    await vi.waitFor(() => expect(fake.state.hung).toBe(1));
+    const broken = app({
+      gate: () => {
+        throw new Error("控えの形が違う");
+      },
+    });
+    const { rt } = host(broken, s);
+    await rt.alarm();
+    expect(s.rows("select status from rt_run")).toEqual([{ status: "error" }]);
+    claude([says("次")]);
+    expect((await host(app(), s).rt.ask(ask({ requestId: "r2" }))).answer).toBe("次");
+  });
+
   it("30分を過ぎた回は走らせず、使った分だけ知らせて締める", async () => {
     const s = sqlStorage();
     const told: Told[] = [];

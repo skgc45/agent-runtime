@@ -149,8 +149,8 @@ export class RuntimeHost<S extends Shape> {
     );
     await this.#alarming?.catch(() => {});
     await this.#armQueue.catch(() => {});
-    await this.#ctx.storage.deleteAll();
     await this.#ctx.storage.deleteAlarm();
+    await this.#ctx.storage.deleteAll();
   }
 }
 

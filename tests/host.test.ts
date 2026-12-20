@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { restoreBookmark, RuntimeHost, takeBookmark } from "../src/cloudflare.ts";
-import { monthPrefix, nextExpiry } from "../src/index.ts";
+import { type App, monthPrefix, nextExpiry } from "../src/index.ts";
 import {
   app,
   ask,
@@ -11,6 +11,7 @@ import {
   never,
   says,
   sqlStorage,
+  TestGate,
   type TestShape,
   type Told,
   tool,
@@ -88,6 +89,22 @@ describe("確定の通知", () => {
     pass(MINUTE);
     await host(app({ onSettled: async (t) => void told.push(t) }), s).rt.alarm();
     expect(told).toHaveLength(1);
+  });
+
+  it("知らせが返らなくても、答えと同じ会話の次の回を待たせない", async () => {
+    claude([says("はい"), says("次")]);
+    const { rt } = host(app({ onSettled: () => never }));
+    expect((await rt.ask(ask())).answer).toBe("はい");
+    expect((await rt.ask(ask({ requestId: "r2" }))).answer).toBe("次");
+  });
+
+  it("口を外した版で開いたら、残った予定を消す", async () => {
+    const s = sqlStorage();
+    claude([says("はい")]);
+    await host(app({ onSettled: () => never }), s).rt.ask(ask());
+    pass(MINUTE);
+    await host(app(), s).rt.alarm();
+    expect(s.rows("select notify_due from rt_run")).toEqual([{ notify_due: null }]);
   });
 
   it("始められなかった回・呼ばせなかった回も届く", async () => {
@@ -341,5 +358,39 @@ describe("回", () => {
       expect((await host(a).rt.ask(ask({ toolNames: ["look"] }))).error).toBe(`stopped: ${reason}`);
       expect(fake.state.hung).toBe(0);
     }
+  });
+});
+
+describe("アプリの口の例外", () => {
+  const boom = () => {
+    throw new Error("検査の不具合");
+  };
+  const gate = (over: object): App<TestShape>["gate"] => (spec, run, state) =>
+    Object.assign(new TestGate(spec, run, state), over);
+
+  it.each([
+    ["verdict", { verdict: async () => boom() }],
+    ["conclude", { conclude: async () => boom() }],
+  ])("検査の %s が投げたら、実体を落とさずこの回だけ失敗にする", async (_, over) => {
+    claude([says("はい"), says("次")]);
+    let broken = true;
+    const { rt, s, abort } = host(
+      app({ gate: (...a) => (broken ? gate(over)(...a) : new TestGate(...a)) }),
+    );
+    const r = await rt.ask(ask());
+    expect(r).toMatchObject({ status: "error", error: "答えを確かめられませんでした", answer: null });
+    expect(r.usage.turns).toBe(1);
+    expect(abort).not.toHaveBeenCalled();
+    expect(s.rows("select status from rt_run")).toEqual([{ status: "error" }]);
+    broken = false;
+    expect((await rt.ask(ask({ requestId: "r2" }))).answer).toBe("次");
+  });
+
+  it("やり直しの枠を確かめられなければ、やり直さずに締める", async () => {
+    claude([{ ...says("途中"), stop: "max_tokens" }]);
+    const { rt, abort } = host(app({ spend: { roomForRetry: async () => boom() } }));
+    const r = await rt.ask(ask({ retry: { model: UPPER } }));
+    expect(r.status).toBe("error");
+    expect(abort).not.toHaveBeenCalled();
   });
 });

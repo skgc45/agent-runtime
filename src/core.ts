@@ -46,6 +46,18 @@ export type CoreOptions<S extends Shape> = {
   onBroken?: (cause: unknown) => void;
 };
 
+/** 検査そのものが壊れた回。アプリの conclude は呼ばない */
+type Broken = {
+  status: "error";
+  answer: null;
+  error: string;
+  retry: null;
+  discard: true;
+  extra: null;
+  flags?: undefined;
+  broken: true;
+};
+
 /** 会話の形。明示された値だけから作る。式を変えると、使っているアプリの会話がすべて切れる */
 export async function shapeOf(
   a: Pick<
@@ -72,6 +84,8 @@ const NOTIFY_WAIT_MS = 60_000;
 
 export const INTERRUPTED = "途中で止まりました";
 export const NOT_STARTED = "始められませんでした";
+export const GATE_BROKEN = "答えを確かめられませんでした";
+const SETTLE_TIMEOUT_MS = 30_000;
 
 /** pi に渡したあとの失敗。続きは開き直して締める */
 class AfterSubmit extends Error {
@@ -87,7 +101,7 @@ type Resumable<S extends Shape> = {
   submission: Submission;
 };
 
-type Attempt<S extends Shape> = { run: LiveRun<S>; verdict: Verdict<S>; renewed: boolean };
+type Attempt<S extends Shape> = { run: LiveRun<S>; verdict: Verdict<S> | Broken; renewed: boolean };
 
 export class RuntimeCore<S extends Shape> {
   #harness!: Harness;
@@ -421,7 +435,12 @@ export class RuntimeCore<S extends Shape> {
     if (run.wrote) return "wrote";
     if (run.late(this.#now())) return "late";
     const usage = await this.#metering.usageOf(run.runId);
-    return (await this.#o.app.spend.roomForRetry(run, usage)) ? null : "cap";
+    try {
+      return (await this.#o.app.spend.roomForRetry(run, usage)) ? null : "cap";
+    } catch (cause) {
+      log("agent.spend_failed", { runId: run.runId, reason: reasonOf(cause) });
+      return "cap";
+    }
   }
 
   /** 道具とフックが、この会話からこの回を引けるようにする */
@@ -474,11 +493,33 @@ export class RuntimeCore<S extends Shape> {
     conv: Conversation,
     submission: Submission,
     run: LiveRun<S>,
-  ): Promise<Verdict<S>> {
+  ): Promise<Verdict<S> | Broken> {
     const end = await this.#endOf(conv, await submission.wait(ctx), run);
-    const verdict = await run.gate.verdict(end);
-    await this.#o.ledger.saveGate(run.requestId, run.gate.state());
+    let verdict: Verdict<S> | Broken;
+    let state: S["gateState"];
+    try {
+      verdict = await run.gate.verdict(end);
+      state = run.gate.state();
+    } catch (cause) {
+      return this.#gateFailed(run, cause);
+    }
+    await this.#o.ledger.saveGate(run.requestId, state);
     return verdict;
+  }
+
+  /** 検査の例外は開き直しても直らない。実体を落とさず、この回だけ失敗にする */
+  #gateFailed(run: LiveRun<S>, cause: unknown): Broken {
+    if (this.#closed) throw cause;
+    log("agent.gate_failed", { runId: run.runId, kind: run.kind, reason: reasonOf(cause) });
+    return {
+      status: "error",
+      answer: null,
+      error: GATE_BROKEN,
+      retry: null,
+      discard: true,
+      extra: null,
+      broken: true,
+    };
   }
 
   async #endOf(
@@ -492,7 +533,10 @@ export class RuntimeCore<S extends Shape> {
       return { kind: "answer", answer: answerOf(entry?.model?.[0]) };
     }
     if (run.modelError !== null && KEY_READ_FAILED.test(run.modelError)) {
-      const blocked = await this.#o.app.spend.block?.();
+      const blocked = await this.#o.app.spend.block?.().catch((cause: unknown) => {
+        log("agent.spend_failed", { runId: run.runId, reason: reasonOf(cause) });
+        return null;
+      });
       if (blocked) return stopped({ reason: "spend", message: blocked.message });
     }
     return {
@@ -510,7 +554,14 @@ export class RuntimeCore<S extends Shape> {
     closing: Closing<S>,
     retriedWith?: string,
   ): Promise<AskResult<S>> {
-    const last = (await run.gate.conclude?.(verdict, closing)) ?? verdict;
+    let last = verdict;
+    if (!("broken" in verdict)) {
+      try {
+        last = (await run.gate.conclude?.(verdict, closing)) ?? verdict;
+      } catch (cause) {
+        last = this.#gateFailed(run, cause);
+      }
+    }
     if (last.status !== "ok" || last.discard) {
       await this.#o.ledger.deleteConversation(run.conversationId);
     }
@@ -565,7 +616,7 @@ export class RuntimeCore<S extends Shape> {
       ...app.logFields?.(result),
     });
     // 開く途中は外を呼ばない。次のアラームで届ける
-    if (row && this.#opened) await this.#deliver(row);
+    if (row && this.#opened) void this.#tell(row);
     return result;
   }
 
@@ -578,12 +629,24 @@ export class RuntimeCore<S extends Shape> {
     return first ? (JSON.parse(first) as AskResult<S>) : fallback;
   }
 
+  /** 答えと次の回を、知らせの遅れで待たせない。届かなければアラームが送り直す */
+  async #tell(row: RunRow): Promise<void> {
+    try {
+      await this.#deliver(row);
+      if (!this.#closed) await this.#o.onActivity?.();
+    } catch (cause) {
+      if (!this.#closed) log("agent.settle_failed", { runId: row.run_id, reason: reasonOf(cause) });
+    }
+  }
+
   async #deliver(row: RunRow): Promise<void> {
     const { ledger, app } = this.#o;
-    if (this.#closed || !app.onSettled || row.result_json === null) return;
+    if (this.#closed || row.notify_due === null) return;
+    // 口を外した版で開いたとき。予定を残すとアラームが鳴り続ける
+    if (!app.onSettled || row.result_json === null) return ledger.settled(row);
     const result = JSON.parse(row.result_json) as AskResult<S>;
     try {
-      await app.onSettled({
+      const told = app.onSettled({
         runId: row.run_id,
         kind: row.kind,
         context: JSON.parse(row.context_json ?? "{}") as S["context"],
@@ -593,6 +656,7 @@ export class RuntimeCore<S extends Shape> {
         startedAt: row.started_at,
         ...(result.retriedWith === undefined ? {} : { retriedWith: result.retriedWith }),
       });
+      await within(told, SETTLE_TIMEOUT_MS);
       if (!this.#closed) await ledger.settled(row);
     } catch (cause) {
       if (this.#closed) return;
@@ -623,27 +687,16 @@ export class RuntimeCore<S extends Shape> {
         if (found) this.#abandoned.push(found.conv);
         continue;
       }
-      const run = new LiveRun<S>({
-        requestId: row.request_id,
-        runId: row.run_id,
-        conversationId: row.conv_key,
-        kind: row.kind,
-        context: JSON.parse(row.context_json ?? "{}") as S["context"],
-        attempt: row.attempt,
-        now: row.started_at,
-        notes: (row.notes_json === null
-          ? { left: row.budget_left }
-          : JSON.parse(row.notes_json)) as S["notes"],
-        limits: app.limits(row.kind),
-      });
-      run.responses = row.responses;
-      for (const { callId, ...call } of await ledger.callsOf(row.run_id)) run.record(callId, call);
-      this.#enter(
-        found.conv,
-        run,
-        row.gate_json === null ? null : (JSON.parse(row.gate_json) as S["gateSpec"]),
-        row.gate_state === null ? null : (JSON.parse(row.gate_state) as S["gateState"]),
-      );
+      const calls = await ledger.callsOf(row.run_id);
+      let run: LiveRun<S>;
+      try {
+        run = this.#revive(found.conv, row, calls);
+      } catch (cause) {
+        log("agent.recover_failed", { runId: row.run_id, reason: reasonOf(cause) });
+        await this.#interrupt(row);
+        this.#abandoned.push(found.conv);
+        continue;
+      }
       if (!found.settled) {
         if (run.responses >= run.limits.maxTurns) run.stopped = { reason: "turns", message: null };
         else if (await this.#metering.overCap(run)) run.stopped = { reason: "cap", message: null };
@@ -652,6 +705,35 @@ export class RuntimeCore<S extends Shape> {
       this.#recovered.push({ row, run, conv: found.conv, submission: found.submission });
       log("agent.run_recovered", { runId: row.run_id, kind: row.kind });
     }
+  }
+
+  #revive(
+    conv: Conversation,
+    row: RunRow,
+    calls: Awaited<ReturnType<RunLedger["callsOf"]>>,
+  ): LiveRun<S> {
+    const run = new LiveRun<S>({
+      requestId: row.request_id,
+      runId: row.run_id,
+      conversationId: row.conv_key,
+      kind: row.kind,
+      context: JSON.parse(row.context_json ?? "{}") as S["context"],
+      attempt: row.attempt,
+      now: row.started_at,
+      notes: (row.notes_json === null
+        ? { left: row.budget_left }
+        : JSON.parse(row.notes_json)) as S["notes"],
+      limits: this.#o.app.limits(row.kind),
+    });
+    run.responses = row.responses;
+    for (const { callId, ...call } of calls) run.record(callId, call);
+    this.#enter(
+      conv,
+      run,
+      row.gate_json === null ? null : (JSON.parse(row.gate_json) as S["gateSpec"]),
+      row.gate_state === null ? null : (JSON.parse(row.gate_state) as S["gateState"]),
+    );
+    return run;
   }
 
   async #find(
@@ -719,6 +801,19 @@ export class RuntimeCore<S extends Shape> {
       const found = await this.#find(row);
       if (found) this.#abort(found.conv);
     }
+  }
+}
+
+/** 返らない約束を待ち続けない */
+async function within<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${ms}ms で返らない`)), ms);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
