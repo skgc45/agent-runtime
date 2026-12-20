@@ -1,0 +1,16 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "timezone": "Asia/Tokyo",
+  "schedule": ["before 9am on monday"],
+  "minimumReleaseAge": "7 days",
+  "packageRules": [
+    {
+      "description": "piは保存の形が変わることがあり、上げると前の版に戻せない。4つを揃えて1本のPRにし、人が確かめてマージする",
+      "matchPackageNames": ["@earendil-works/**"],
+      "groupName": "pi",
+      "rangeStrategy": "pin",
+      "automerge": false
+    }
+  ]
+}
