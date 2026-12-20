@@ -188,11 +188,16 @@ export const calls = (name: string, input: object = {}, id = "t1"): PiReply => (
 /** 返事が尽きたら、応答の来ないまま止まる。ここで実体が落ちたとみなす */
 export function claude(replies: PiReply[]) {
   const fake = fakeAnthropic(replies);
-  const state = { hung: 0 };
+  const state = { hung: 0, aborted: 0 };
   vi.stubGlobal("fetch", (...a: Parameters<typeof fetch>) => {
     if (fake.bodies.length < replies.length) return fake.fetchMock(...a);
     state.hung++;
-    return new Promise(() => {});
+    return new Promise((_, reject) => {
+      a[1]?.signal?.addEventListener("abort", () => {
+        state.aborted++;
+        reject(a[1]?.signal?.reason);
+      });
+    });
   });
   return Object.assign(fake, { state });
 }

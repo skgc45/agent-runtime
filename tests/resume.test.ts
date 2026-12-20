@@ -179,9 +179,9 @@ describe("落として開き直す", () => {
     expect(r).toMatchObject({ status: "ok", answer: "葉が見えます" });
     expect(r.calls).toEqual([{ name: "photo", input: {}, result: "写真1枚" }]);
     expect(JSON.stringify(next.bodies[0])).toContain(data);
-    // 画像は1枚ぶんのトークンで見込む。字数で数えると、この2要求だけで0.2ドルを超える
+    // 画像は1枚ぶんのトークンで見込む。字数で数えると、0.02ドルを超える
     expect(r.usage.reservedUsd).toBeGreaterThan(0);
-    expect(r.usage.reservedUsd).toBeLessThan(0.05);
+    expect(r.usage.reservedUsd).toBeLessThan(0.005);
   });
 
   it("列を足す前の表も開け、残り枠は budget_left から戻る", async () => {
