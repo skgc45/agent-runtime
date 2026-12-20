@@ -107,7 +107,7 @@ export class TestGate implements Gate<TestShape> {
     const seen = end.kind === "stopped" ? end.reason : end.kind;
     const base = { discard: false, extra: { rewrites: this.#state.rewrites, seen } };
     if (end.kind === "answer" && end.answer.stopReason === "stop" && !this.#bad(end.answer.text)) {
-      return { ...base, status: "ok", answer: end.answer.text, error: null, retry: false };
+      return { ...base, status: "ok", answer: end.answer.text, error: null, retry: null };
     }
     const error =
       end.kind === "answer"
@@ -115,7 +115,7 @@ export class TestGate implements Gate<TestShape> {
         : end.kind === "stopped"
           ? `stopped: ${end.reason} ${end.message ?? ""}`.trim()
           : `${end.status}: ${end.modelError ?? end.detail ?? ""}`;
-    return { ...base, status: "error", answer: null, error, retry: true };
+    return { ...base, status: "error", answer: null, error, retry: error };
   }
 
   state(): TestShape["gateState"] {

@@ -179,8 +179,8 @@ export type Verdict<S extends Shape> = {
   status: "ok" | "error";
   answer: string | null;
   error: string | null;
-  /** 上のモデルでやり直したい失敗 */
-  retry: boolean;
+  /** 上のモデルでやり直したい理由。ログに残る。やり直さない終わりなら null */
+  retry: string | null;
   /** 差し替えたなど、次の問いに続けない会話 */
   discard: boolean;
   /** turn に答えと一緒に残す印 */

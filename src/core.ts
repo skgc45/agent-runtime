@@ -325,8 +325,8 @@ export class RuntimeCore<S extends Shape> {
       if (!first) return await this.#closedResult(a.requestId, runId);
       submitted = true;
       const { retry } = a;
-      const block = first.verdict.retry ? await this.#retryBlock(a, first.run) : null;
-      if (!first.verdict.retry || block !== null || !retry) {
+      const block = first.verdict.retry !== null ? await this.#retryBlock(a, first.run) : null;
+      if (first.verdict.retry === null || block !== null || !retry) {
         return await this.#conclude(first, {
           retried: false,
           blocked: block,
@@ -334,7 +334,7 @@ export class RuntimeCore<S extends Shape> {
           recovered: false,
         });
       }
-      log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.error) });
+      log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.retry) });
       await this.#o.ledger.deleteConversation(a.conversationId);
       const second = await this.#attempt(
         { ...a, ...retry },
@@ -681,7 +681,7 @@ export class RuntimeCore<S extends Shape> {
           { run, verdict, renewed: false },
           {
             retried,
-            blocked: verdict.retry && !retried ? "resumed" : null,
+            blocked: verdict.retry !== null && !retried ? "resumed" : null,
             first: null,
             recovered: true,
           },
