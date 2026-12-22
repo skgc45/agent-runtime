@@ -15,7 +15,7 @@ import type {
 import { fakeAnthropic, type PiReply } from "./piFake.ts";
 
 export const BASE = "claude-haiku-5-5";
-export const UPPER = "claude-sonnet-5-5";
+export const UPPER = "claude-sonnet-5-6";
 
 export type TestShape = {
   kind: "talk" | "digest";

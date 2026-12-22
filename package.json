@@ -1,6 +1,6 @@
 {
   "name": "agent-runtime",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Durable Object の中で、落ちても続きから締まるエージェントの回を動かす",
   "license": "MIT",
   "type": "module",
@@ -31,10 +31,10 @@
     "check": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.8.0",
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-durable": "1.8.0",
-    "@earendil-works/pi-schema": "1.8.0"
+    "@earendil-works/chord": "1.11.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-durable": "1.11.0",
+    "@earendil-works/pi-schema": "1.11.0"
   },
   "peerDependencies": {
     "@cloudflare/workers-types": "^5.0.0",
