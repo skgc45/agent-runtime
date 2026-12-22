@@ -22,7 +22,7 @@ export function streamOf(reply: PiReply, id = "msg_1"): string {
       id,
       type: "message",
       role: "assistant",
-      model: reply.model ?? "claude-sonnet-5-5",
+      model: reply.model ?? "claude-sonnet-5-6",
       content: [],
       stop_reason: null,
       usage: {
