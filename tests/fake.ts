@@ -186,20 +186,26 @@ export const calls = (name: string, input: object = {}, id = "t1"): PiReply => (
 });
 
 /** 返事が尽きたら、応答の来ないまま止まる。ここで実体が落ちたとみなす */
-export function claude(replies: PiReply[]) {
+export function claudeFetch(replies: PiReply[]) {
   const fake = fakeAnthropic(replies);
   const state = { hung: 0, aborted: 0 };
-  vi.stubGlobal("fetch", (...a: Parameters<typeof fetch>) => {
+  const send: typeof fetch = (...a) => {
     if (fake.bodies.length < replies.length) return fake.fetchMock(...a);
     state.hung++;
-    return new Promise((_, reject) => {
+    return new Promise<Response>((_, reject) => {
       a[1]?.signal?.addEventListener("abort", () => {
         state.aborted++;
         reject(a[1]?.signal?.reason);
       });
     });
-  });
-  return Object.assign(fake, { state });
+  };
+  return Object.assign(fake, { state, fetch: send });
+}
+
+export function claude(replies: PiReply[]) {
+  const fake = claudeFetch(replies);
+  vi.stubGlobal("fetch", fake.fetch);
+  return fake;
 }
 
 export const never = new Promise<never>(() => {});

@@ -56,6 +56,11 @@ export class MyRuntime extends DurableObject<Env> {
 }
 ```
 
+`models` には、要るときだけ次の2つを足す。どちらも会話の形に入らないので、足しても外しても会話は続く。
+
+- `fetch`: モデルへの要求をすべてこれで送る。サービスバインディングを通すなら `fetch: (input, init) => env.PROXY.fetch(input, init)` と書く（`env.PROXY.fetch` をそのまま渡すと `this` が外れる）。宛先は `https://api.anthropic.com` のまま届く。省くとグローバルの `fetch`
+- `messageThreads: false`: 続きの差分だけを送る方式（`thread`）を使わず、毎回全文を送る。`thread` を断る中継先で、断られて送り直す往復を省く。省くと使う
+
 クラスは SQLite の Durable Object（`new_sqlite_classes`）にする。各欄の意味は `src/types.ts` の型に書いてある。守ること:
 
 - `context`・`notes`・関門の `state()` は DO に保存されるので、JSON にできる値だけにする。関数や接続は持たせない
