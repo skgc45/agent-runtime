@@ -36,12 +36,24 @@ type Anthropic = ReturnType<typeof anthropicProvider>;
 
 export function runtimeModels(o: ModelOptions, allow: () => Promise<void>) {
   const capped = (provider: Anthropic, id: string, cap?: number): Anthropic => {
-    const limit = <M extends { id: string; maxTokens: number }>(m: M): M => ({
+    const limit = <M extends { id: string; maxTokens: number; compat?: object }>(m: M): M => ({
       ...m,
       maxTokens: cap ?? o.outputCaps[m.id] ?? m.maxTokens,
       ...(id === PROVIDER ? {} : { provider: id }),
+      ...(o.messageThreads === undefined
+        ? {}
+        : { compat: { ...m.compat, supportsMessageThreads: o.messageThreads } }),
     });
-    return { ...provider, id, getModels: () => provider.getModels().map(limit) };
+    const send = o.fetch ? { fetch: o.fetch } : {};
+    return {
+      ...provider,
+      id,
+      getModels: () => provider.getModels().map(limit),
+      stream: (model, context, options) =>
+        provider.stream(model, context, { ...options, ...send } as typeof options),
+      streamSimple: (model, context, options) =>
+        provider.streamSimple(model, context, { ...options, ...send }),
+    };
   };
   const models = createModels({ credentials: keyStore(o.apiKey, allow) });
   const base = anthropicProvider();

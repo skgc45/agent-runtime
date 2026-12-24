@@ -234,6 +234,10 @@ export type ModelOptions = {
   outputCaps: Record<string, number>;
   /** AskInput.maxTokens に渡してよい値 */
   customCaps: number[];
+  /** モデルへの要求をすべてこれで送る。サービスバインディングは `(i, init) => env.X.fetch(i, init)` の形で渡す。無ければグローバルの fetch */
+  fetch?: typeof fetch;
+  /** false なら続きの差分だけを送る方式（thread）を使わず、毎回全文を送る。thread を断る中継先に使う。無ければ pi の既定 */
+  messageThreads?: boolean;
 };
 
 /** アプリが渡すもの */
