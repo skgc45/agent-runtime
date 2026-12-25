@@ -224,7 +224,12 @@ describe("返らないアプリの口", () => {
         ask({ ...(at("history") ? { history: hang } : {}), ...(at("roomForRetry") ? { retry: { model: UPPER } } : {}) }),
       );
       const second = rt.ask(ask({ requestId: "r2" }));
-      for (let i = 0; i < 8; i++) await vi.advanceTimersByTimeAsync(60_000);
+      let done = false;
+      drop(second.finally(() => (done = true)));
+      for (let i = 0; i < 20_000 && !done; i++) {
+        if (hung) await vi.advanceTimersByTimeAsync(60_000);
+        await new Promise((r) => setImmediate(r));
+      }
       expect((await first).status).toBe("error");
       expect((await second).answer).toBe("次");
       expect((await rt.status()).inflight).toBe(0);
