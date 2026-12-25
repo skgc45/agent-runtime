@@ -14,10 +14,9 @@ import { answerOf, type LiveRun } from "./run.ts";
 import type { RunLedger } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import type { App, Shape, ToolContent, ToolScope } from "./types.ts";
+import { APP_TIMEOUT_MS, within } from "./within.ts";
 
 export const REFUSED = JSON.stringify({ refused: "この会話からは呼べません" });
-
-const TOOL_TIMEOUT_MS = 5 * 60_000;
 
 type Deps<S extends Shape> = {
   runs: ReadonlyMap<number, LiveRun<S>>;
@@ -97,7 +96,7 @@ export function piTools<S extends Shape>(
         if (!run) return { output: [{ type: "text", text: REFUSED }] };
         if (run.stopped !== null) return { output: [{ type: "text", text: REFUSED }] };
         run.doing.set(api.callId, name);
-        const limitMs = tool.timeoutMs ?? TOOL_TIMEOUT_MS;
+        const limitMs = tool.timeoutMs ?? APP_TIMEOUT_MS;
         const late = new AbortController();
         const timer = setTimeout(
           () => late.abort(new Error(`${name} が ${limitMs}ms で返らない`)),
@@ -166,11 +165,12 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
       const run = runs.get(api.conversationId);
       if (!run || run.stopped?.reason === "user") return undefined;
       try {
-        const request = await run.gate.review(answerOf(message));
+        const request = await within(run.gate.review(answerOf(message)));
         await ledger.saveGate(run.requestId, run.gate.state());
         return request === undefined ? undefined : { kind: "continue" as const, continue: request };
       } catch (cause) {
-        run.gateError = cause ?? "error";
+        run.gateError = reasonOf(cause);
+        await ledger.saveGateError(run.requestId, run.gateError);
         return undefined;
       }
     },

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RuntimeHost } from "../src/cloudflare.ts";
 import { runtimeAsker } from "../src/index.ts";
-import { app, ask, calls, claude, host, says, sqlStorage, type Store, TestGate, tool } from "./fake.ts";
+import { app, ask, calls, claude, host, never, says, sqlStorage, type Store, TestGate, tool, UPPER } from "./fake.ts";
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 10, 23, 3, 0, 0) });
@@ -70,6 +70,35 @@ describe("検査の例外", () => {
 });
 
 describe("取り直し", () => {
+  it("review が投げたあとに落ちても、確かめていない答えを通さない", async () => {
+    const s = sqlStorage();
+    claude([says("確かめていない答え")]);
+    const a = app({
+      gate: (spec, run, state) =>
+        Object.assign(new TestGate(spec, run, state), {
+          review: async () => {
+            throw new Error("検査が壊れた");
+          },
+        }),
+    });
+    let fail = true;
+    const exec = s.storage.sql.exec;
+    s.storage.sql.exec = (query, ...params) => {
+      if (fail && query.startsWith("select * from rt_run where request_id = ? and status")) {
+        fail = false;
+        throw new Error("保存できない");
+      }
+      return exec(query, ...params);
+    };
+    await expect(host(a, s).rt.ask(ask())).rejects.toThrow("保存できない");
+    const { rt } = host(a, s);
+    expect(await wakeUntil(rt as never, rt.ask(ask()))).toMatchObject({
+      status: "error",
+      answer: null,
+      error: "答えを確かめられませんでした",
+    });
+  });
+
   it("書く道具が終わった直後に落ちたら、中断ではなく、控えた結果をモデルに渡す", async () => {
     const s = sqlStorage();
     const write = vi.fn(async () => "3番に書いた");
@@ -130,6 +159,77 @@ describe("取り直し", () => {
     expect((await rt.ask(ask({ requestId: "r2" }))).answer).toBe("新しい月");
     expect((await rt.status()).prefix).toBe("pi_202612_");
   });
+});
+
+describe("新しい会話の最初の回", () => {
+  it("前のやり取りを取る間に落ちても、聞き直すと付く", async () => {
+    const s = sqlStorage();
+    const reading = vi.fn();
+    claude([]);
+    const history = () => {
+      reading();
+      return never;
+    };
+    drop(host(app(), s).rt.ask(ask({ history })));
+    await vi.waitFor(() => expect(reading).toHaveBeenCalled());
+    const fake = claude([says("答え")]);
+    await host(app(), s).rt.ask(ask({ history: async () => "前のやり取り" }));
+    expect(JSON.stringify(fake.bodies[0])).toContain("前のやり取り");
+  });
+
+  it("前のやり取りが1度読めなくても、次の回に付く", async () => {
+    const fake = claude([says("答え")]);
+    const { rt } = host();
+    const broken = async () => {
+      throw new Error("読めない");
+    };
+    expect((await rt.ask(ask({ history: broken }))).error).toBe("始められませんでした");
+    await rt.ask(ask({ requestId: "r2", history: async () => "前のやり取り" }));
+    expect(JSON.stringify(fake.bodies[0])).toContain("前のやり取り");
+  });
+});
+
+describe("返らないアプリの口", () => {
+  it.each(["review", "verdict", "conclude", "history", "roomForRetry", "block"])(
+    "%s が返らなくても回は締まり、同じ会話の次の回が始まる",
+    async (where) => {
+      vi.useFakeTimers({
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+        now: Date.UTC(2026, 10, 23, 3, 0, 0),
+      });
+      let hung = false;
+      const hang = () => {
+        if (hung) return Promise.resolve(null as never);
+        hung = true;
+        return never;
+      };
+      const at = (name: string) => where === name;
+      const cut = { ...says("途中"), stop: "max_tokens" as const };
+      claude(at("roomForRetry") ? [cut, says("次")] : at("history") || at("block") ? [says("次")] : [says("1"), says("次")]);
+      let made = 0;
+      const { rt } = host(
+        app({
+          spend: {
+            roomForRetry: at("roomForRetry") ? hang : async () => true,
+            block: at("block") ? hang : async () => null,
+          },
+          gate: (spec, run, state) => {
+            const gate = new TestGate(spec, run, state);
+            if (made++ > 0) return gate;
+            return at("review") || at("verdict") || at("conclude") ? Object.assign(gate, { [where]: hang }) : gate;
+          },
+        }),
+      );
+      const first = rt.ask(
+        ask({ ...(at("history") ? { history: hang } : {}), ...(at("roomForRetry") ? { retry: { model: UPPER } } : {}) }),
+      );
+      const second = rt.ask(ask({ requestId: "r2" }));
+      for (let i = 0; i < 8; i++) await vi.advanceTimersByTimeAsync(60_000);
+      expect((await first).status).toBe("error");
+      expect((await second).answer).toBe("次");
+      expect((await rt.status()).inflight).toBe(0);
+    },
+  );
 });
 
 it("アプリの片づけが投げても、開けて、回を受ける", async () => {

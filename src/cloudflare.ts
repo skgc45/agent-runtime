@@ -5,8 +5,11 @@ import { RunLedger, type SqlDb } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { alarmAt, dropExpired, livePrefixes } from "./prefix.ts";
 import type { App, AskInput, AskResult, Progress, Shape, Started } from "./types.ts";
+import { within } from "./within.ts";
 
 const FALLBACK_MS = 60_000;
+// blockConcurrencyWhile は30秒で実体を落とす。その前に片づけを待つのをやめる
+const SWEEP_WAIT_MS = 20_000;
 const ABORT_AFTER_MS = 1_000;
 
 export type HostOptions<S extends Shape> = {
@@ -84,7 +87,7 @@ export class RuntimeHost<S extends Shape> {
     }
     await this.ledger.dropExpired(now);
     try {
-      await this.#o.onSweep?.(now);
+      if (this.#o.onSweep) await within(this.#o.onSweep(now), SWEEP_WAIT_MS);
     } catch (cause) {
       log("agent.sweep_failed", { reason: reasonOf(cause) });
     }

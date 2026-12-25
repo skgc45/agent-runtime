@@ -68,6 +68,7 @@ const ADDED: Record<string, Record<string, string>> = {
     notify_due: "integer",
     unsent: "integer not null default 0",
     halted: "integer not null default 0",
+    gate_error: "text",
   },
   rt_call: { failed: "integer not null default 0" },
   usage_event: { source: "text not null default 'model'" },
@@ -112,6 +113,8 @@ export type RunRow = {
   unsent: number;
   /** 使う人が止めた。落ちて開き直しても、続きを走らせない */
   halted: number;
+  /** review が投げた理由。開き直しても、確かめていない答えを通さない */
+  gate_error: string | null;
 };
 
 export type Claim = { state: "new" } | { state: "conflict" } | { state: "exists"; row: RunRow };
@@ -308,6 +311,14 @@ export class RunLedger {
     return this.#db.run(
       "update rt_run set gate_state = ? where request_id = ? and status = 'running'",
       JSON.stringify(state),
+      requestId,
+    );
+  }
+
+  saveGateError(requestId: string, reason: string): Promise<void> {
+    return this.#db.run(
+      "update rt_run set gate_error = ? where request_id = ? and status = 'running'",
+      reason,
       requestId,
     );
   }
