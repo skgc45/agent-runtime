@@ -189,6 +189,20 @@ describe("新しい会話の最初の回", () => {
   });
 });
 
+it("やり直しを始められなくても、実体を落とさず、1回目の判定で締める", async () => {
+  claude([{ ...says("途中"), stop: "max_tokens" as const }]);
+  let reads = 0;
+  const { rt, abort } = host();
+  const history = async () => {
+    if (reads++ > 0) throw new Error("読めない");
+    return "前のやり取り";
+  };
+  const r = await rt.ask(ask({ retry: { model: UPPER }, history }));
+  expect(r).toMatchObject({ status: "error", error: "stop: length" });
+  expect(r.retriedWith).toBeUndefined();
+  expect(abort).not.toHaveBeenCalled();
+});
+
 describe("返らないアプリの口", () => {
   it.each(["review", "verdict", "conclude", "history", "roomForRetry", "block"])(
     "%s が返らなくても回は締まり、同じ会話の次の回が始まる",
