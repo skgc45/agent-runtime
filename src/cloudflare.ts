@@ -4,7 +4,7 @@ import { RuntimeCore } from "./core.ts";
 import { RunLedger, type SqlDb } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { alarmAt, dropExpired, livePrefixes } from "./prefix.ts";
-import type { App, AskInput, AskResult, Shape, Started } from "./types.ts";
+import type { App, AskInput, AskResult, Progress, Shape, Started } from "./types.ts";
 
 const FALLBACK_MS = 60_000;
 const ABORT_AFTER_MS = 1_000;
@@ -112,6 +112,14 @@ export class RuntimeHost<S extends Shape> {
 
   async start(input: AskInput<S>): Promise<Started<S>> {
     return (await this.core()).start(input);
+  }
+
+  async progress(requestId: string): Promise<Progress | null> {
+    return (await this.core()).progress(requestId);
+  }
+
+  async stop(requestId: string): Promise<boolean> {
+    return (await this.core()).stop(requestId);
   }
 
   async status(): Promise<{ prefix: string; inflight: number }> {

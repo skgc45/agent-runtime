@@ -105,6 +105,15 @@ export type Started<S extends Shape> =
   | { state: "running"; runId: string; result: Promise<AskResult<S>> | undefined }
   | { state: "new"; result: Promise<AskResult<S>> };
 
+/** 回の途中。道具の名前だけで、入力と結果は出さない */
+export type Progress = {
+  state: "running" | "done";
+  /** いまの試行で終わった道具 */
+  calls: string[];
+  /** 動いている道具 */
+  doing: string[];
+};
+
 /** 1回の聞き取り。道具・検査・上限の判定に渡る */
 export type Run<S extends Shape> = {
   readonly requestId: string;
@@ -158,7 +167,8 @@ export type Spend<S extends Shape> = {
   roomForRetry(run: Run<S>, usage: UsageTotals): Promise<boolean>;
 };
 
-export type StopReason = "turns" | "cap" | "late" | "spend";
+/** user は stop で止めた回。上のモデルでやり直さない */
+export type StopReason = "turns" | "cap" | "late" | "spend" | "user";
 
 export type Answer = { text: string; stopReason: string };
 

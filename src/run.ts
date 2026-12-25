@@ -28,6 +28,10 @@ export class LiveRun<S extends Shape> implements Run<S> {
   modelError: string | null = null;
   /** pi がこの会話の要求に付ける番号。要約の要求から回を引くのに使う */
   session: string | null = null;
+  /** モデルの応答を待っている */
+  asking = false;
+  /** 動いている道具の名前。callId で引く */
+  readonly doing = new Map<string, string>();
   readonly #calls = new Map<string, TraceCall>();
 
   constructor(o: Omit<Run<S>, "calls"> & { limits: Limits }) {
@@ -40,6 +44,11 @@ export class LiveRun<S extends Shape> implements Run<S> {
     this.now = o.now;
     this.notes = o.notes;
     this.limits = o.limits;
+  }
+
+  /** 応答も道具も待っていない */
+  get idle(): boolean {
+    return !this.asking && this.doing.size === 0;
   }
 
   get calls(): TraceCall[] {
