@@ -255,5 +255,6 @@ export type App<S extends Shape> = {
   keepTurns: boolean;
   /** 送る前に、かかりうる額を見込みの行で足しておく */
   reserve: boolean;
+  /** 長くなった会話を、回の中で要約して縮める。使った分は回に足すが、見込みの行は作らない */
   compaction: boolean;
 };
