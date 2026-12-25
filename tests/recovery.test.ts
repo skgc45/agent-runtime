@@ -203,6 +203,59 @@ it("やり直しを始められなくても、実体を落とさず、1回目の
   expect(abort).not.toHaveBeenCalled();
 });
 
+it("やり直しを始められず1回目の答えを返したら、その会話を続けられる", async () => {
+  const fake = claude([says("弱い答え"), says("次")]);
+  const gate: ReturnType<typeof app>["gate"] = (spec, run, state) => {
+    const g = new TestGate(spec, run, state);
+    const verdict = g.verdict.bind(g);
+    g.verdict = async (end) => {
+      const v = await verdict(end);
+      return v.answer === "弱い答え" ? { ...v, retry: "weak" } : v;
+    };
+    return g;
+  };
+  let reads = 0;
+  const history = async () => {
+    if (reads++ > 0) throw new Error("読めない");
+    return "前";
+  };
+  const { rt } = host(app({ gate }));
+  const r = await rt.ask(ask({ text: "REMEMBER-ME", retry: { model: UPPER }, history }));
+  expect(r).toMatchObject({ status: "ok", answer: "弱い答え" });
+  expect((await rt.ask(ask({ requestId: "r2" }))).renewed).toBe(false);
+  expect(JSON.stringify(fake.bodies[1])).toContain("REMEMBER-ME");
+});
+
+describe("1行に収まらない history で保存に失敗したら、実体を落として開き直させる", () => {
+  const limited = () => {
+    const s = sqlStorage();
+    const exec = s.storage.sql.exec;
+    s.storage.sql.exec = ((q: string, ...p: never[]) => {
+      if (p.some((v) => typeof v === "string" && (v as string).length > 2_000_000)) {
+        throw new Error("string or blob too big: SQLITE_TOOBIG");
+      }
+      return exec(q, ...p);
+    }) as typeof exec;
+    return s;
+  };
+  const history = "x".repeat(2_100_000);
+
+  it("1回目", async () => {
+    claude([]);
+    const { rt, abort } = host(app(), limited());
+    await rt.ask(ask({ history })).catch(() => {});
+    expect(abort).toHaveBeenCalledTimes(1);
+  });
+
+  it("やり直し", async () => {
+    claude([says("一つめ"), { ...says("途中"), stop: "max_tokens" as const }]);
+    const { rt, abort } = host(app(), limited());
+    await rt.ask(ask({ requestId: "r0" }));
+    await rt.ask(ask({ retry: { model: UPPER }, history })).catch(() => {});
+    expect(abort).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("返らないアプリの口", () => {
   it.each(["review", "verdict", "conclude", "history", "roomForRetry", "block"])(
     "%s が返らなくても回は締まり、同じ会話の次の回が始まる",
