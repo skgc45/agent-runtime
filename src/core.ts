@@ -122,7 +122,7 @@ type Attempt<S extends Shape> = {
   run: LiveRun<S>;
   verdict: Verdict<S> | Broken;
   renewed: boolean;
-  /** pi に渡さずに締める。続きの会話には何も足していない */
+  /** pi に渡さずに締める。会話の対応はまだ書き換えていない */
   unsent?: boolean;
 };
 
@@ -441,7 +441,19 @@ export class RuntimeCore<S extends Shape> {
       const second = await this.#attempt(
         { ...a, ...retry },
         this.#liveRun(a, now, runId, RETRY_ATTEMPT),
-      );
+      ).catch((cause: unknown) => {
+        if (this.#closed || cause instanceof AfterSubmit || cause instanceof SessionFailed) throw cause;
+        log("agent.retry_failed", { runId, reason: reasonOf(cause) });
+        return "unstarted" as const;
+      });
+      if (second === "unstarted") {
+        return await this.#conclude(first, {
+          retried: false,
+          blocked: "unstarted",
+          first: null,
+          recovered: false,
+        });
+      }
       if (!second) return await this.#closedResult(a.requestId, runId);
       return await this.#conclude(
         second,
@@ -686,7 +698,7 @@ export class RuntimeCore<S extends Shape> {
         last = this.#gateFailed(run, cause);
       }
     }
-    const untouched = run.once || (unsent && !renewed);
+    const untouched = run.once || unsent;
     if ((last.status !== "ok" || last.discard) && !untouched) {
       await this.#o.ledger.deleteConversation(run.conversationId);
     }
@@ -846,11 +858,8 @@ export class RuntimeCore<S extends Shape> {
       if (!found.settled) {
         if (run.stopped === null && run.responses >= run.limits.maxTurns) {
           run.stopped = { reason: "turns", message: null };
-        } else if (run.stopped === null && run.late(now)) {
-          run.stopped = { reason: "late", message: null };
-        } else if (run.stopped === null && (await this.#metering.overCap(run))) {
-          run.stopped = { reason: "cap", message: null };
         }
+        run.stopped ??= await this.#metering.overLimit(run);
         if (run.stopped !== null) this.#abandoned.push(found.conv);
       }
       this.#recovered.push({ row, run, conv: found.conv, submission: found.submission });

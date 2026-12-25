@@ -80,6 +80,36 @@ describe("要求の直前の上限", () => {
     expect(JSON.stringify(fake.bodies[1])).toContain("REMEMBER-ME");
   });
 
+  it("別のモデルで聞いた回が送る前に止まっても、元の会話の文脈を消さない", async () => {
+    const fake = claude([says("一つめ"), says("三つめ")]);
+    const { rt } = host(app({ limits: limits({ deadlineMs: 10_000 }) }));
+    await rt.ask(ask({ text: "REMEMBER-ME" }));
+    await rt.ask(ask({ requestId: "r2", model: UPPER, now: Date.now() - 20_000 }));
+    await rt.ask(ask({ requestId: "r3" }));
+    expect(JSON.stringify(fake.bodies[1])).toContain("REMEMBER-ME");
+  });
+
+  it("アプリが許したやり直しの1本目の途中で落ちても、額では止めずに続ける", async () => {
+    const s = sqlStorage();
+    const a = app({ limits: limits({ capUsd: 0.05 }) });
+    const input = ask({ retry: { model: UPPER } });
+    const first = claude([{ ...says("途中"), stop: "max_tokens" as const }]);
+    void host(a, s).rt.ask(input).catch(() => {});
+    await vi.waitFor(() => expect(first.state.hung).toBe(1));
+    claude([says("上の答え")]);
+    const { rt } = host(a, s);
+    let done = false;
+    const asked = rt.ask(input).finally(() => {
+      done = true;
+    });
+    for (let i = 0; i < 200 && !done; i++) {
+      await rt.alarm();
+      await new Promise((r) => setTimeout(r, 5));
+      pass(1000);
+    }
+    expect(await asked).toMatchObject({ status: "ok", answer: "上の答え", retriedWith: UPPER });
+  });
+
   it("上限を確かめている間に止めても、止めたことが消えない", async () => {
     const fake = claude([calls("look"), says("届かない")]);
     let stop = () => {};

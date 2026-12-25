@@ -207,7 +207,8 @@ export type Verdict<S extends Shape> = {
   extra: S["extra"];
 };
 
-export type RetryBlock = "off" | "wrote" | "late" | "cap" | "resumed";
+/** unstarted は、やり直しを始められなかった（history が投げたなど） */
+export type RetryBlock = "off" | "wrote" | "late" | "cap" | "resumed" | "unstarted";
 
 /** どこまでやって締めるか */
 export type Closing<S extends Shape> = {
