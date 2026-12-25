@@ -23,7 +23,8 @@ export function totalsOf(rows: UsageRow[]): UsageTotals {
     else out.costUsd += r.costUsd;
     if (r.source !== "model") continue;
     out.model = r.model;
-    if (!r.reserved) out.turns++;
+    // 失敗した要求や、鍵の前で断った要求は、使用量が無い
+    if (!r.reserved && r.input + r.output + r.cacheRead + r.cacheWrite > 0) out.turns++;
   }
   return out;
 }

@@ -137,6 +137,17 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
   const tools = piTools(table, deps);
   const { metering, runs, ledger } = deps;
   const hooks = hook(GenerationTask, {
+    // 道具の間・列で待つ間・再試行を待つ間に、上限を過ぎていることがある
+    beforeRequest: async (_, api, context) => {
+      const run = runs.get(api.conversationId);
+      if (!run) return undefined;
+      run.stopped ??= await metering.overLimit(run);
+      const signal = context.abortSignal;
+      if (run.stopped === null || !signal) return undefined;
+      deps.stop(api.conversationId, run);
+      // フックの例外は飲み込まれて要求が出るので、降ろされるまで待つ
+      return untilAborted(new Promise<never>(() => {}), signal);
+    },
     beforeProviderRequest: async ({ model, payload }, api) => {
       const run = runs.get(api.conversationId);
       if (run) run.asking = true;
@@ -148,7 +159,7 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
       if (run) run.asking = false;
       await metering.record(api.conversationId, run, message);
       if (!run) return;
-      run.responses++;
+      if (message.stopReason !== "error") run.responses++;
       run.modelError = message.stopReason === "error" ? (message.errorMessage ?? "error") : null;
       await ledger.progress(run.requestId, { responses: run.responses, notes: run.notes });
       // 書き終えた答え（stop・length）の回はもう要求を出さないので、捨てずに通す

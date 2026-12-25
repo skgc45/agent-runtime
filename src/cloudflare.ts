@@ -69,8 +69,9 @@ export class RuntimeHost<S extends Shape> {
       onBroken: () => this.#abort("runtime broken"),
     });
     await this.#sweep();
-    await this.#arm();
+    // 取り直した回が走り始めてから置く。先に置くと、締める前にまた落ちた回を起こすものが無い
     this.#core.resume();
+    await this.#arm();
     return this.#core;
   }
 

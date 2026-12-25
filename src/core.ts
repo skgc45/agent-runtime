@@ -254,6 +254,7 @@ export class RuntimeCore<S extends Shape> {
   /** 走っている回は締めずに手を離す。開き直せば続きから締まる */
   async close(): Promise<void> {
     this.#closed = true;
+    await this.#rotating?.catch(() => {});
     await this.#harness.close(ctx);
     await Promise.all(this.#lines.values());
   }
@@ -270,6 +271,7 @@ export class RuntimeCore<S extends Shape> {
 
   async #reopen(prefix: string): Promise<void> {
     await this.#harness.close(ctx);
+    if (this.#closed) throw new Error("閉じています");
     await this.#openHarness(prefix);
     await this.#o.onRotate?.();
   }
