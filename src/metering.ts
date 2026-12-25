@@ -109,10 +109,17 @@ export class Metering<S extends Shape> {
     return capUsd !== null && spentUsd(await this.usageOf(run.runId)) >= capUsd;
   }
 
+  /** 回の時間・額の上限。上のモデルでのやり直しの1本目は、アプリが roomForRetry で許した額なので、額では止めない */
+  async overLimit(run: LiveRun<S>): Promise<Stop | null> {
+    if (run.late(this.#now())) return { reason: "late", message: null };
+    if (run.attempt > 1 && run.responses === 0) return null;
+    return (await this.overCap(run)) ? { reason: "cap", message: null } : null;
+  }
+
   /** 続きを呼ばせずに止める理由 */
   async stopReason(run: LiveRun<S>): Promise<Stop | null> {
-    if (run.late(this.#now())) return { reason: "late", message: null };
-    if (await this.overCap(run)) return { reason: "cap", message: null };
+    const over = await this.overLimit(run);
+    if (over) return over;
     const hit = await this.#blocked();
     return hit ? { reason: "spend", message: hit.message } : null;
   }
