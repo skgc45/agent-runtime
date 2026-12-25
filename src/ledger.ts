@@ -209,7 +209,14 @@ export class RunLedger {
       if (row && (row.unsent === 0 || row.status === "running")) return { state: "exists", row };
       if (row) {
         await tx.run("delete from turn where request_id = ?", a.requestId);
-        await tx.run("delete from rt_run where request_id = ?", a.requestId);
+        // まだ届いていない前の通知は、番号を空けて残す。同じ runId なら、聞き直した回の通知が代わりになる
+        if (row.notify_due !== null && row.run_id !== a.runId) {
+          await tx.run(
+            "update rt_run set request_id = ?, unsent = 0 where request_id = ?",
+            `${a.requestId}#${row.run_id}`,
+            a.requestId,
+          );
+        } else await tx.run("delete from rt_run where request_id = ?", a.requestId);
       }
       const other = await tx.get(
         "select 1 as hit from rt_run where conv_key = ? and kind <> ? limit 1",
@@ -427,7 +434,7 @@ export class RunLedger {
           requestId,
         });
       }
-      if (a.notifyDue === null) await clearRun(tx, row);
+      if (a.notifyDue === null) await clearRun(tx, { ...row, finished_at: a.now });
       return true;
     });
   }
@@ -449,9 +456,10 @@ export class RunLedger {
   postpone(row: RunRow, now: number): Promise<void> {
     const wait = Math.min(Math.max(now - (row.finished_at ?? now), NOTIFY_MIN_MS), NOTIFY_MAX_MS);
     return this.#db.run(
-      "update rt_run set notify_due = ? where request_id = ? and notify_due is not null",
+      "update rt_run set notify_due = ? where run_id = ? and finished_at = ? and notify_due is not null",
       now + wait,
-      row.request_id,
+      row.run_id,
+      row.finished_at,
     );
   }
 
@@ -584,10 +592,12 @@ export class RunLedger {
   }
 }
 
+/** 番号ではなく回で引く。通知を待つ間に、同じ番号で聞き直した回が走っていることがある */
 async function clearRun(tx: SqlExec, row: RunRow): Promise<void> {
-  await tx.run("delete from rt_call where run_id = ?", row.run_id);
-  await tx.run(
-    "update rt_run set notify_due = null, context_json = null, notes_json = null, gate_json = null, gate_state = null where request_id = ?",
-    row.request_id,
+  const n = await tx.runCounted(
+    "update rt_run set notify_due = null, context_json = null, notes_json = null, gate_json = null, gate_state = null where run_id = ? and finished_at = ?",
+    row.run_id,
+    row.finished_at,
   );
+  if (n > 0) await tx.run("delete from rt_call where run_id = ?", row.run_id);
 }

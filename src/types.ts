@@ -140,7 +140,7 @@ export type ToolScope<S extends Shape> = Run<S> & {
   readonly signal: AbortSignal;
   /** 書いた。この回はもう上のモデルでやり直さない */
   markWrote(): void;
-  /** 道具の中で使った分を、この回に足す。往復に数えず、最後のモデルも替えない */
+  /** 道具の中で使った分を、この回に足す。往復に数えず、最後のモデルも替えない。回が締まったあとに足した分は、月の合計にだけ入り、結果と通知には入らない */
   addUsage(usage: UsageNumbers): Promise<void>;
 };
 

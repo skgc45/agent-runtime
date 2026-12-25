@@ -116,7 +116,13 @@ type Found =
   | "unsent"
   | undefined;
 
-type Attempt<S extends Shape> = { run: LiveRun<S>; verdict: Verdict<S> | Broken; renewed: boolean };
+type Attempt<S extends Shape> = {
+  run: LiveRun<S>;
+  verdict: Verdict<S> | Broken;
+  renewed: boolean;
+  /** pi に渡さずに締める。続きの会話には何も足していない */
+  unsent?: boolean;
+};
 
 export class RuntimeCore<S extends Shape> {
   #harness!: Harness;
@@ -272,7 +278,7 @@ export class RuntimeCore<S extends Shape> {
   ): Promise<{ conv: Conversation; fresh: boolean }> {
     const { ledger, app } = this.#o;
     const { defaultModel, customCaps } = app.models;
-    const row = await ledger.conversation(a.conversationId);
+    const row = a.once ? undefined : await ledger.conversation(a.conversationId);
     const shape = await shapeOf(a, defaultModel);
     if (row && row.prefix === this.#prefix && row.shape === shape) {
       const conv = await this.#harness.conversation(row.piId as ConversationId, ctx);
@@ -435,7 +441,7 @@ export class RuntimeCore<S extends Shape> {
         });
       }
       log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.retry) });
-      await this.#o.ledger.deleteConversation(a.conversationId);
+      if (!a.once) await this.#o.ledger.deleteConversation(a.conversationId);
       const second = await this.#attempt(
         { ...a, ...retry },
         this.#liveRun(a, now, runId, RETRY_ATTEMPT),
@@ -477,6 +483,7 @@ export class RuntimeCore<S extends Shape> {
       now,
       notes: structuredClone(a.notes),
       limits: this.#o.app.limits(a.kind),
+      once: a.once === true,
     });
   }
 
@@ -512,14 +519,14 @@ export class RuntimeCore<S extends Shape> {
     try {
       if (this.#halted.has(a.requestId)) {
         run.stopped = { reason: "user", message: null };
-        return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh };
+        return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh, unsent: true };
       }
       const content = [history, a.preface, a.text].filter(Boolean).join("\n\n");
       const submission = await conv
         .submit({ type: "input", content, requestId: a.requestId }, ctx)
         .catch(async (cause: unknown) => {
           // 受け取れない会話を残すと、月が替わるまで同じ失敗が続く
-          if (!this.#closed) await ledger.deleteConversation(a.conversationId);
+          if (!this.#closed && !a.once) await ledger.deleteConversation(a.conversationId);
           throw cause;
         });
       try {
@@ -660,7 +667,7 @@ export class RuntimeCore<S extends Shape> {
 
   /** 締める。始めた回も、落ちたあとに取り直した回もここを通る */
   async #conclude(
-    { run, verdict, renewed }: Attempt<S>,
+    { run, verdict, renewed, unsent = false }: Attempt<S>,
     closing: Closing<S>,
     retriedWith?: string,
   ): Promise<AskResult<S>> {
@@ -676,7 +683,8 @@ export class RuntimeCore<S extends Shape> {
         last = this.#gateFailed(run, cause);
       }
     }
-    if (last.status !== "ok" || last.discard) {
+    const untouched = run.once || (unsent && !renewed);
+    if ((last.status !== "ok" || last.discard) && !untouched) {
       await this.#o.ledger.deleteConversation(run.conversationId);
     }
     const { calls } = run;
@@ -864,6 +872,7 @@ export class RuntimeCore<S extends Shape> {
         ? { left: row.budget_left }
         : JSON.parse(row.notes_json)) as S["notes"],
       limits: this.#o.app.limits(row.kind),
+      once: row.once === 1,
     });
     run.responses = row.responses;
     for (const { callId, failed, ...call } of calls) {
@@ -925,7 +934,7 @@ export class RuntimeCore<S extends Shape> {
 
   async #interrupt(row: RunRow): Promise<void> {
     // pi に届いていない回は会話に何も残していない。同じ会話の前の回が、まだ使っていることがある
-    if (row.pi_conv !== null) await this.#o.ledger.deleteConversation(row.conv_key);
+    if (row.pi_conv !== null && row.once === 0) await this.#o.ledger.deleteConversation(row.conv_key);
     const all = await this.#o.ledger.callsOf(row.run_id);
     const calls = all.flatMap(({ name, input, result, failed }) =>
       failed ? [] : [{ name, input, result }],
