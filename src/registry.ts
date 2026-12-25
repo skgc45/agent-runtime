@@ -5,6 +5,7 @@ import {
   GenerationTask,
   hook,
   type ToolRegistration,
+  ToolTask,
 } from "@earendil-works/pi-durable";
 import type { Schema } from "@earendil-works/pi-schema";
 import { z } from "zod";
@@ -164,14 +165,27 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
     onYield: async (message, api) => {
       const run = runs.get(api.conversationId);
       if (!run || run.stopped?.reason === "user") return undefined;
-      const request = await run.gate.review(answerOf(message));
-      await ledger.saveGate(run.requestId, run.gate.state());
-      return request === undefined ? undefined : { kind: "continue" as const, continue: request };
+      try {
+        const request = await run.gate.review(answerOf(message));
+        await ledger.saveGate(run.requestId, run.gate.state());
+        return request === undefined ? undefined : { kind: "continue" as const, continue: request };
+      } catch (cause) {
+        run.gateError = cause ?? "error";
+        return undefined;
+      }
+    },
+  });
+  // 書く道具が終わり、pi が結果を確定する前に落ちた。中断と伝えると、モデルがもう一度書く
+  const recovered = hook(ToolTask, {
+    afterTool: async (call, result, api) => {
+      if (!result.diagnostics?.some((d) => d.code === "interrupted")) return undefined;
+      const done = runs.get(api.conversationId)?.callOf(call.id);
+      return done && { output: [{ type: "text" as const, text: done.result }] };
     },
   });
   const registry = createRegistry();
   registry.install(
-    defineExtension({ name: "agent-runtime", tools: Object.values(tools), hooks: [hooks] }),
+    defineExtension({ name: "agent-runtime", tools: Object.values(tools), hooks: [hooks, recovered] }),
   );
   return { registry, tools };
 }

@@ -7,7 +7,7 @@ const HEARTBEAT_MS = 60_000;
 
 const NAME_RE = /^(pi_(\d{4})(\d{2})_)\w+$/;
 
-const prefixOfMonth = (month: string): string => `pi_${month}_`;
+export const prefixOfMonth = (month: string): string => `pi_${month}_`;
 
 export const monthPrefix = (now: number): string => prefixOfMonth(jstMonth(now));
 

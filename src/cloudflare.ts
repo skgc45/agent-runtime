@@ -83,7 +83,11 @@ export class RuntimeHost<S extends Shape> {
       log("agent.runtime_swept", { prefixes: dead.join(",") });
     }
     await this.ledger.dropExpired(now);
-    await this.#o.onSweep?.(now);
+    try {
+      await this.#o.onSweep?.(now);
+    } catch (cause) {
+      log("agent.sweep_failed", { reason: reasonOf(cause) });
+    }
   }
 
   /** 置き直しは1本の列にし、そのつどいまの状態から決める。古い判断が新しい予約を消さない */
