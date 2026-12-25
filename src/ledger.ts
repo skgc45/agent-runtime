@@ -73,8 +73,8 @@ const ADDED: Record<string, Record<string, string>> = {
   usage_event: { source: "text not null default 'model'" },
 };
 
-/** Durable Object の1行の上限（8MB）に、同じ行のほかの列の余裕を見た値 */
-export const MAX_STORED_BYTES = 4_000_000;
+/** 1行の上限は、公式文書では 8MB だが、2026年7月の workerd は 2MB で断る。低い方に、ほかの列の余裕を見た値 */
+export const MAX_STORED_BYTES = 1_500_000;
 /** 大きすぎて控えに残せなかった道具の結果 */
 export const TOO_LONG = "（長すぎるため残していません）";
 
