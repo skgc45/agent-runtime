@@ -1,4 +1,4 @@
-import type { CredentialStore } from "@earendil-works/pi-ai";
+import type { AssistantMessage, CredentialStore } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { ModelOptions } from "./types.ts";
@@ -34,7 +34,11 @@ export function providerFor(maxTokens: number | undefined, customCaps: number[])
 
 type Anthropic = ReturnType<typeof anthropicProvider>;
 
-export function runtimeModels(o: ModelOptions, allow: () => Promise<void>) {
+export function runtimeModels(
+  o: ModelOptions,
+  allow: () => Promise<void>,
+  onSummary: (session: string | undefined, message: AssistantMessage) => Promise<void>,
+) {
   const capped = (provider: Anthropic, id: string, cap?: number): Anthropic => {
     const limit = <M extends { id: string; maxTokens: number; compat?: object }>(m: M): M => ({
       ...m,
@@ -61,5 +65,12 @@ export function runtimeModels(o: ModelOptions, allow: () => Promise<void>) {
   for (const cap of o.customCaps) {
     models.setProvider(capped(base, providerFor(cap, o.customCaps), cap));
   }
+  // pi が completeSimple を使うのは会話の要約だけで、要約は回のフックを通らない
+  const complete = models.completeSimple.bind(models);
+  models.completeSimple = async (model, context, options) => {
+    const message = await complete(model, context, options);
+    await onSummary(options?.sessionId, message);
+    return message;
+  };
   return models;
 }

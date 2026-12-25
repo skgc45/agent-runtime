@@ -11,6 +11,7 @@ import {
   says,
   sqlStorage,
   type TestShape,
+  type Told,
   tool,
   UPPER,
 } from "./fake.ts";
@@ -108,6 +109,46 @@ describe("渡した fetch", () => {
     const r = await rt.ask(ask({ requestId: "r3" }));
     expect(r.answer).toBe("三つめ");
     expect(JSON.stringify(fake.bodies[3]?.messages)).toContain("ここまでの要約");
+  });
+
+  it("要約に使った分は、その回の額に入り、往復と最後のモデルは変わらない", async () => {
+    const long = "あ".repeat(120_000);
+    const fake = claudeFetch([
+      says("一つめ"),
+      says("二つめ", { input: 5_000_000, output: 20 }),
+      { ...says("ここまでの要約", { input: 40_000, output: 500 }), model: UPPER },
+      { ...says("三つめ", { input: 100, output: 20 }), model: BASE },
+    ]);
+    const told: Told[] = [];
+    const { rt, s } = host(
+      via({ fetch: fake.fetch }, { compaction: true, onSettled: async (t) => void told.push(t) }),
+    );
+    await rt.ask(ask({ text: long }));
+    await rt.ask(ask({ requestId: "r2", text: long }));
+    const r = await rt.ask(ask({ requestId: "r3" }));
+    expect(r.usage).toMatchObject({ inputTokens: 40_100, outputTokens: 520, turns: 1, model: BASE });
+    expect(told.at(-1)?.usage).toEqual(r.usage);
+    expect(s.rows("select source, run_id from usage_event order by id").slice(2)).toEqual([
+      { source: "summary", run_id: r.runId },
+      { source: "model", run_id: r.runId },
+    ]);
+  });
+
+  it("裏では要約を始めず、要る大きさになったら回の中で済ませる", async () => {
+    const long = "あ".repeat(120_000);
+    const fake = claudeFetch([
+      says("一つめ"),
+      says("二つめ", { input: 960_000, output: 20 }),
+      says("ここまでの要約"),
+      says("三つめ"),
+    ]);
+    const { rt, s } = host(via({ fetch: fake.fetch }, { compaction: true }));
+    await rt.ask(ask({ text: long }));
+    await rt.ask(ask({ requestId: "r2", text: long }));
+    const r = await rt.ask(ask({ requestId: "r3" }));
+    expect(r.answer).toBe("三つめ");
+    expect(JSON.stringify(fake.bodies[3]?.messages)).toContain("ここまでの要約");
+    expect(s.rows("select 1 from usage_event where run_id = 'untracked'")).toEqual([]);
   });
 });
 

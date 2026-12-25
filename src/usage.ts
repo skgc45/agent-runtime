@@ -1,6 +1,6 @@
 import type { UsageNumbers, UsageTotals } from "./types.ts";
 
-export type UsageRow = UsageNumbers & { reserved: boolean; source: "model" | "tool" };
+export type UsageRow = UsageNumbers & { reserved: boolean; source: "model" | "tool" | "summary" };
 
 /** 回の使用量は、いつも usage_event の行から数える。落ちても数え直しが要らない */
 export function totalsOf(rows: UsageRow[]): UsageTotals {
@@ -21,7 +21,7 @@ export function totalsOf(rows: UsageRow[]): UsageTotals {
     out.cacheWriteTokens += r.cacheWrite;
     if (r.reserved) out.reservedUsd += r.costUsd;
     else out.costUsd += r.costUsd;
-    if (r.source === "tool") continue;
+    if (r.source !== "model") continue;
     out.model = r.model;
     if (!r.reserved) out.turns++;
   }

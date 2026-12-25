@@ -26,6 +26,8 @@ export class LiveRun<S extends Shape> implements Run<S> {
   wrote = false;
   stopped: Stop | null = null;
   modelError: string | null = null;
+  /** pi がこの会話の要求に付ける番号。要約の要求から回を引くのに使う */
+  session: string | null = null;
   readonly #calls = new Map<string, TraceCall>();
 
   constructor(o: Omit<Run<S>, "calls"> & { limits: Limits }) {

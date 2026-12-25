@@ -127,6 +127,25 @@ describe("落として開き直す", () => {
     expect(next.bodies).toHaveLength(1);
   });
 
+  it("応答待ちのまま落ち続ける回は、呼び直しをやめて締まる", async () => {
+    const s = sqlStorage();
+    let asked = 0;
+    for (let i = 0; i < 12; i++) {
+      const fake = claude([]);
+      const { rt } = host(app(), s);
+      if (i === 0) drop(rt.ask(ask()));
+      for (let n = 0; n < 20 && fake.state.hung === 0; n++) {
+        await rt.alarm();
+        await new Promise((r) => setTimeout(r, 5));
+        if (s.rows<{ status: string }>("select status from rt_run")[0]?.status !== "running") break;
+        vi.setSystemTime(Date.now() + 3000);
+      }
+      asked += fake.state.hung;
+    }
+    expect(s.rows("select status from rt_run")).toEqual([{ status: "error" }]);
+    expect(asked).toBe(3);
+  });
+
   it("上のモデルでのやり直しの途中なら、そのモデルで締まり、1回目の道具の結果は混ざらない", async () => {
     const s = sqlStorage();
     const look = tool(async () => "1回目の結果");

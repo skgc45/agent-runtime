@@ -81,6 +81,20 @@ export class Metering<S extends Shape> {
     return this.#ledger.record(run, { ...usage, now: this.#now(), source: "tool" });
   }
 
+  /** 会話の要約に使った分。往復に数えず、最後のモデルも替えない */
+  addSummary(run: LiveRun<S> | undefined, { model, usage: u }: AssistantMessage): Promise<void> {
+    return this.#ledger.record(run ?? UNTRACKED, {
+      model,
+      input: u.input,
+      output: u.output,
+      cacheRead: u.cacheRead,
+      cacheWrite: u.cacheWrite,
+      costUsd: u.cost.total,
+      now: this.#now(),
+      source: "summary",
+    });
+  }
+
   async usageOf(runId: string): Promise<UsageTotals> {
     return totalsOf(await this.#ledger.usageOf(runId));
   }

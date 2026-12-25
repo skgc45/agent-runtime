@@ -1,9 +1,11 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
   AssistantEntry,
+  DEFAULT_COMPACTION_POLICY,
   type Conversation,
   type ConversationId,
   Harness,
+  ProviderDoc,
   SessionFailed,
   type SettledSubmissionRecord,
   type Storage,
@@ -81,6 +83,11 @@ const THINKING = "medium" as const;
 const MAX_RETRIES = 2;
 const STALE_MS = 30 * 60_000;
 const RETRY_ATTEMPT = 2;
+// 裏の要約は回が締まったあとに終わり、使った分がアプリに届かない。始める大きさは変えずに、回の中で待つ
+const COMPACTION = {
+  reserveTokens: DEFAULT_COMPACTION_POLICY.reserveTokens + DEFAULT_COMPACTION_POLICY.backgroundTokens,
+  backgroundTokens: 0,
+};
 const NOTIFY_WAIT_MS = 60_000;
 
 export const INTERRUPTED = "途中で止まりました";
@@ -130,7 +137,14 @@ export class RuntimeCore<S extends Shape> {
       reserve: o.app.reserve,
       now: () => this.#now(),
     });
-    this.#models = runtimeModels(o.app.models, () => this.#metering.allow());
+    this.#models = runtimeModels(
+      o.app.models,
+      () => this.#metering.allow(),
+      (session, message) => {
+        const run = [...this.#runs.values()].find((r) => r.session === session);
+        return this.#metering.addSummary(run, message);
+      },
+    );
     const built = buildRegistry<S>(o.app.tools, {
       runs: this.#runs,
       ledger: o.ledger,
@@ -170,7 +184,7 @@ export class RuntimeCore<S extends Shape> {
         registry: this.#registry,
         settings: {
           retry: { maxRetries: MAX_RETRIES },
-          ...(app.compaction ? {} : { compaction: { enabled: false } }),
+          compaction: app.compaction ? COMPACTION : { enabled: false },
         },
         ...(onWake ? { onWake } : {}),
       },
@@ -395,6 +409,11 @@ export class RuntimeCore<S extends Shape> {
     });
   }
 
+  async #sessionOf(conv: Conversation): Promise<string | null> {
+    if (!this.#o.app.compaction) return null;
+    return conv.commit(async (tx) => (await tx.doc(ProviderDoc, conv.id)).sessionId, ctx);
+  }
+
   /** 1回の試行。先に締められていた回（長く動かず止めた回）なら undefined */
   async #attempt(a: AskInput<S>, run: LiveRun<S>): Promise<Attempt<S> | undefined> {
     const { ledger, app } = this.#o;
@@ -417,6 +436,7 @@ export class RuntimeCore<S extends Shape> {
             now: run.now,
           });
     if (!begun) return undefined;
+    run.session = await this.#sessionOf(conv);
     this.#enter(conv, run, a.gate ?? null, null);
     try {
       const content = [history, a.preface, a.text].filter(Boolean).join("\n\n");
@@ -710,6 +730,7 @@ export class RuntimeCore<S extends Shape> {
         this.#abandoned.push(found.conv);
         continue;
       }
+      run.session = await this.#sessionOf(found.conv);
       if (!found.settled) {
         if (run.responses >= run.limits.maxTurns) run.stopped = { reason: "turns", message: null };
         else if (await this.#metering.overCap(run)) run.stopped = { reason: "cap", message: null };
