@@ -1,6 +1,6 @@
 import { type LogFields, log, reasonOf } from "./log.ts";
 
-const RESET = /caused object to be reset/;
+const RESET = /caused object to be reset|reset because its code was updated/;
 const RETRY_WAIT_MS = 1_000;
 
 /** Cloudflare 側で Durable Object が落ち直したか。ストレージの確定が30秒を超えたときなど */

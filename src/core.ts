@@ -18,7 +18,7 @@ import { byteLength, MAX_STORED_BYTES, type RunLedger, type RunRow, TOO_LONG } f
 import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
-import { monthOf, monthPrefix } from "./prefix.ts";
+import { monthOf, monthPrefix, prefixOfMonth } from "./prefix.ts";
 import { buildRegistry, haltIfIdle } from "./registry.ts";
 import { answerOf, LiveRun, refusedCount, type Stop } from "./run.ts";
 import type {
@@ -180,10 +180,18 @@ export class RuntimeCore<S extends Shape> {
 
   static async open<S extends Shape>(o: CoreOptions<S>): Promise<RuntimeCore<S>> {
     const core = new RuntimeCore<S>(o);
-    await core.#openHarness(core.#prefix);
+    await core.#openHarness(await core.#prefixToOpen());
     await core.#recover();
     core.#opened = true;
     return core;
+  }
+
+  /** 月をまたいで落ちた回は、始めた月の表でしか続きを走らせられない。月の切り替えは次の回がする */
+  async #prefixToOpen(): Promise<string> {
+    const limit = this.#now() - STALE_MS;
+    const rows = await this.#o.ledger.running();
+    const row = rows.find((r) => r.pi_conv !== null && r.started_at >= limit);
+    return row ? prefixOfMonth(row.month) : this.#prefix;
   }
 
   get prefix(): string {
@@ -210,6 +218,12 @@ export class RuntimeCore<S extends Shape> {
           compaction: app.compaction ? COMPACTION : { enabled: false },
         },
         ...(onWake ? { onWake } : {}),
+        onReport: (report) =>
+          log("agent.pi_report", {
+            kind: report.kind,
+            ...("task" in report && report.task ? { task: report.task.kind } : {}),
+            reason: reasonOf(report.error),
+          }),
       },
       ctx,
     );
@@ -589,6 +603,7 @@ export class RuntimeCore<S extends Shape> {
   }
 
   async #judge(run: LiveRun<S>, end: End): Promise<Verdict<S> | Broken> {
+    if (run.gateError !== null) return this.#gateFailed(run, run.gateError);
     let verdict: Verdict<S> | Broken;
     let state: S["gateState"];
     try {
@@ -820,6 +835,8 @@ export class RuntimeCore<S extends Shape> {
       if (!found.settled) {
         if (run.stopped === null && run.responses >= run.limits.maxTurns) {
           run.stopped = { reason: "turns", message: null };
+        } else if (run.stopped === null && run.late(now)) {
+          run.stopped = { reason: "late", message: null };
         } else if (run.stopped === null && (await this.#metering.overCap(run))) {
           run.stopped = { reason: "cap", message: null };
         }
@@ -903,11 +920,12 @@ export class RuntimeCore<S extends Shape> {
         await this.#leave();
       }
     });
-    result.catch((cause) => log("agent.recover_failed", { reason: reasonOf(cause) }));
+    result.catch((cause) => log("agent.recover_failed", { runId: row.run_id, reason: reasonOf(cause) }));
   }
 
   async #interrupt(row: RunRow): Promise<void> {
-    await this.#o.ledger.deleteConversation(row.conv_key);
+    // pi に届いていない回は会話に何も残していない。同じ会話の前の回が、まだ使っていることがある
+    if (row.pi_conv !== null) await this.#o.ledger.deleteConversation(row.conv_key);
     const all = await this.#o.ledger.callsOf(row.run_id);
     const calls = all.flatMap(({ name, input, result, failed }) =>
       failed ? [] : [{ name, input, result }],
