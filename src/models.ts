@@ -37,7 +37,10 @@ type Anthropic = ReturnType<typeof anthropicProvider>;
 export function runtimeModels(
   o: ModelOptions,
   allow: () => Promise<void>,
-  onSummary: (session: string | undefined, message: AssistantMessage) => Promise<void>,
+  summarize: (
+    session: string | undefined,
+    send: () => Promise<AssistantMessage>,
+  ) => Promise<AssistantMessage>,
 ) {
   const capped = (provider: Anthropic, id: string, cap?: number): Anthropic => {
     const limit = <M extends { id: string; maxTokens: number; compat?: object }>(m: M): M => ({
@@ -67,10 +70,7 @@ export function runtimeModels(
   }
   // pi が completeSimple を使うのは会話の要約だけで、要約は回のフックを通らない
   const complete = models.completeSimple.bind(models);
-  models.completeSimple = async (model, context, options) => {
-    const message = await complete(model, context, options);
-    await onSummary(options?.sessionId, message);
-    return message;
-  };
+  models.completeSimple = (model, context, options) =>
+    summarize(options?.sessionId, () => complete(model, context, options));
   return models;
 }

@@ -52,6 +52,11 @@ function scopeOf<S extends Shape>(
   };
 }
 
+/** 止めた回を pi から降ろす。要求の途中で切ると使用量が届かないので、応答と道具が終わってから */
+export function haltIfIdle<S extends Shape>(run: LiveRun<S>, halt: () => void): void {
+  if (run.stopped !== null && run.idle) halt();
+}
+
 /** 道具の表を pi の道具にする。replay の道具だけ、落ちたあとに走り直してよいと宣言する */
 export function piTools<S extends Shape>(
   table: App<S>["tools"],
@@ -69,13 +74,20 @@ export function piTools<S extends Shape>(
       execute: async (args, api) => {
         const run = deps.runs.get(api.conversationId);
         if (!run) return { output: [{ type: "text", text: REFUSED }] };
-        const output = await tool.run(args, scopeOf(run, api.callId, deps.metering));
-        const call = { name, input: args as unknown, result: textOf(output) };
-        run.record(api.callId, call);
-        await deps.ledger.recordCall(run, api.callId, call, run.notes);
-        return {
-          output: typeof output === "string" ? [{ type: "text", text: output }] : output,
-        };
+        if (run.stopped !== null) return { output: [{ type: "text", text: REFUSED }] };
+        run.doing.set(api.callId, name);
+        try {
+          const output = await tool.run(args, scopeOf(run, api.callId, deps.metering));
+          const call = { name, input: args as unknown, result: textOf(output) };
+          run.record(api.callId, call);
+          await deps.ledger.recordCall(run, api.callId, call, run.notes);
+          return {
+            output: typeof output === "string" ? [{ type: "text", text: output }] : output,
+          };
+        } finally {
+          run.doing.delete(api.callId);
+          haltIfIdle(run, () => deps.stop(api.conversationId, run));
+        }
       },
     }) as ToolRegistration;
   }
@@ -88,18 +100,22 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
   const { metering, runs, ledger } = deps;
   const hooks = hook(GenerationTask, {
     beforeProviderRequest: async ({ model, payload }, api) => {
-      await metering.reserve(api.conversationId, runs.get(api.conversationId), model, payload);
+      const run = runs.get(api.conversationId);
+      if (run) run.asking = true;
+      await metering.reserve(api.conversationId, run, model, payload);
       return undefined;
     },
     afterResponse: async (message, api) => {
       const run = runs.get(api.conversationId);
+      if (run) run.asking = false;
       await metering.record(api.conversationId, run, message);
       if (!run) return;
       run.responses++;
       run.modelError = message.stopReason === "error" ? (message.errorMessage ?? "error") : null;
       await ledger.progress(run.requestId, { responses: run.responses, notes: run.notes });
       // 書き終えた答え（stop・length）の回はもう要求を出さないので、捨てずに通す
-      if (run.stopped !== null || !["toolUse", "error"].includes(message.stopReason)) return;
+      if (!["toolUse", "error"].includes(message.stopReason)) return;
+      if (run.stopped !== null) return deps.stop(api.conversationId, run);
       const turnsSpent =
         message.stopReason === "toolUse" && run.responses >= run.limits.maxTurns;
       run.stopped = turnsSpent
@@ -109,7 +125,7 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
     },
     onYield: async (message, api) => {
       const run = runs.get(api.conversationId);
-      if (!run) return undefined;
+      if (!run || run.stopped?.reason === "user") return undefined;
       const request = await run.gate.review(answerOf(message));
       await ledger.saveGate(run.requestId, run.gate.state());
       return request === undefined ? undefined : { kind: "continue" as const, continue: request };

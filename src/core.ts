@@ -19,7 +19,7 @@ import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
 import { monthOf, monthPrefix } from "./prefix.ts";
-import { buildRegistry } from "./registry.ts";
+import { buildRegistry, haltIfIdle } from "./registry.ts";
 import { answerOf, LiveRun, refusedCount, type Stop } from "./run.ts";
 import type {
   App,
@@ -27,6 +27,7 @@ import type {
   AskResult,
   Closing,
   End,
+  Progress,
   RetryBlock,
   Shape,
   Started,
@@ -89,6 +90,7 @@ const COMPACTION = {
   backgroundTokens: 0,
 };
 const NOTIFY_WAIT_MS = 60_000;
+const HALT_KEEP_MS = 10 * 60_000;
 
 export const INTERRUPTED = "途中で止まりました";
 export const NOT_STARTED = "始められませんでした";
@@ -124,6 +126,8 @@ export class RuntimeCore<S extends Shape> {
   readonly #lines = new Map<string, Promise<void>>();
   readonly #live = new Map<string, Promise<AskResult<S>>>();
   readonly #runs = new Map<number, LiveRun<S>>();
+  /** 止めると言われた回と、その時刻。始まる前・列で待っている間・やり直しに移る間も覚えておく */
+  readonly #halted = new Map<string, number>();
   readonly #metering: Metering<S>;
   readonly #models: ReturnType<typeof runtimeModels>;
   readonly #tools: Record<string, ToolRegistration>;
@@ -140,9 +144,23 @@ export class RuntimeCore<S extends Shape> {
     this.#models = runtimeModels(
       o.app.models,
       () => this.#metering.allow(),
-      (session, message) => {
-        const run = [...this.#runs.values()].find((r) => r.session === session);
-        return this.#metering.addSummary(run, message);
+      async (session, send) => {
+        const live = [...this.#runs].find(([, r]) => r.session === session);
+        if (!live) {
+          const message = await send();
+          await this.#metering.addSummary(undefined, message);
+          return message;
+        }
+        const [id, run] = live;
+        run.asking = true;
+        try {
+          const message = await send();
+          await this.#metering.addSummary(run, message);
+          return message;
+        } finally {
+          run.asking = false;
+          haltIfIdle(run, () => void this.#stopRun(id, run));
+        }
       },
     );
     const built = buildRegistry<S>(o.app.tools, {
@@ -314,6 +332,39 @@ export class RuntimeCore<S extends Shape> {
     return { state: "new", result };
   }
 
+  async progress(requestId: string): Promise<Progress | null> {
+    const row = await this.#o.ledger.run(requestId);
+    if (!row) return null;
+    const run = this.#liveOf(requestId)?.[1];
+    return {
+      state: row.status === "running" ? "running" : "done",
+      calls: run?.calls.map((c) => c.name) ?? [],
+      doing: run ? [...run.doing.values()] : [],
+    };
+  }
+
+  /** 次の要求と道具を出さずに締める。いま待っている応答と道具は、使用量を残すため終わりまで受ける。もう締めた回なら false。まだ届いていない回は、届いたときに締める */
+  async stop(requestId: string): Promise<boolean> {
+    const row = await this.#o.ledger.run(requestId);
+    if (row && row.status !== "running") return false;
+    const now = this.#now();
+    for (const [id, at] of this.#halted) {
+      if (at < now - HALT_KEEP_MS && !this.#live.has(id)) this.#halted.delete(id);
+    }
+    this.#halted.set(requestId, now);
+    const live = this.#liveOf(requestId);
+    if (live && live[1].stopped === null) {
+      const [id, run] = live;
+      run.stopped = { reason: "user", message: null };
+      await this.#stopRun(id, run);
+    }
+    return true;
+  }
+
+  #liveOf(requestId: string): [number, LiveRun<S>] | undefined {
+    return [...this.#runs].find(([, run]) => run.requestId === requestId);
+  }
+
   /** 同じ会話の回は1本の列にする。範囲の上書きと、会話の二重作成を防ぐ */
   #enqueue(
     conversationId: string,
@@ -331,6 +382,7 @@ export class RuntimeCore<S extends Shape> {
     void tail.then(() => {
       if (this.#lines.get(conversationId) === tail) this.#lines.delete(conversationId);
       this.#live.delete(requestId);
+      this.#halted.delete(requestId);
     });
     return result;
   }
@@ -439,6 +491,10 @@ export class RuntimeCore<S extends Shape> {
     run.session = await this.#sessionOf(conv);
     this.#enter(conv, run, a.gate ?? null, null);
     try {
+      if (this.#halted.has(a.requestId)) {
+        run.stopped = { reason: "user", message: null };
+        return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh };
+      }
       const content = [history, a.preface, a.text].filter(Boolean).join("\n\n");
       const submission = await conv
         .submit({ type: "input", content, requestId: a.requestId }, ctx)
@@ -507,6 +563,8 @@ export class RuntimeCore<S extends Shape> {
   async #stopRun(conversationId: number, run: LiveRun<S>): Promise<void> {
     try {
       const conv = await this.#harness.conversation(conversationId as ConversationId, ctx);
+      // 会話を引くあいだに次の要求が出ていたら、その応答のあとで止める
+      if (run.stopped?.reason === "user" && !run.idle) return;
       await conv?.abort(ctx);
     } catch (cause) {
       log("agent.abort_failed", { runId: run.runId, reason: reasonOf(cause) });
@@ -522,7 +580,10 @@ export class RuntimeCore<S extends Shape> {
     submission: Submission,
     run: LiveRun<S>,
   ): Promise<Verdict<S> | Broken> {
-    const end = await this.#endOf(conv, await submission.wait(ctx), run);
+    return this.#judge(run, await this.#endOf(conv, await submission.wait(ctx), run));
+  }
+
+  async #judge(run: LiveRun<S>, end: End): Promise<Verdict<S> | Broken> {
     let verdict: Verdict<S> | Broken;
     let state: S["gateState"];
     try {
@@ -532,7 +593,7 @@ export class RuntimeCore<S extends Shape> {
       return this.#gateFailed(run, cause);
     }
     await this.#o.ledger.saveGate(run.requestId, state);
-    return verdict;
+    return run.stopped?.reason === "user" ? { ...verdict, retry: null } : verdict;
   }
 
   /** 検査の例外は開き直しても直らない。実体を落とさず、この回だけ失敗にする */
