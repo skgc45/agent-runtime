@@ -5,6 +5,7 @@ import type {
   Run,
   Shape,
   StopReason,
+  ToolFailure,
   TraceCall,
 } from "./types.ts";
 
@@ -33,6 +34,7 @@ export class LiveRun<S extends Shape> implements Run<S> {
   /** 動いている道具の名前。callId で引く */
   readonly doing = new Map<string, string>();
   readonly #calls = new Map<string, TraceCall>();
+  readonly #failures = new Map<string, ToolFailure>();
 
   constructor(o: Omit<Run<S>, "calls"> & { limits: Limits }) {
     this.requestId = o.requestId;
@@ -58,6 +60,16 @@ export class LiveRun<S extends Shape> implements Run<S> {
   /** 落ちたあとに走り直した道具は、同じ callId で置き換わる */
   record(callId: string, call: TraceCall): void {
     this.#calls.set(callId, call);
+    this.#failures.delete(callId);
+  }
+
+  get failures(): ToolFailure[] {
+    return [...this.#failures.values()];
+  }
+
+  fail(callId: string, failure: ToolFailure): void {
+    this.#failures.set(callId, failure);
+    this.#calls.delete(callId);
   }
 
   late(now: number): boolean {

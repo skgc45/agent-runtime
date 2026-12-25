@@ -1,6 +1,6 @@
 import { jstMonth } from "./jst.ts";
 import { expiredMonths } from "./prefix.ts";
-import type { TraceCall, UsageNumbers } from "./types.ts";
+import type { ToolFailure, TraceCall, UsageNumbers } from "./types.ts";
 import type { UsageRow } from "./usage.ts";
 
 type Value = string | number | null;
@@ -67,9 +67,18 @@ const ADDED: Record<string, Record<string, string>> = {
     retry_model: "text",
     notify_due: "integer",
     unsent: "integer not null default 0",
+    halted: "integer not null default 0",
   },
+  rt_call: { failed: "integer not null default 0" },
   usage_event: { source: "text not null default 'model'" },
 };
+
+/** 1行の上限は、公式文書では 8MB だが、2026年7月の workerd は 2MB で断る。低い方に、ほかの列の余裕を見た値 */
+export const MAX_STORED_BYTES = 1_500_000;
+/** 大きすぎて控えに残せなかった道具の結果 */
+export const TOO_LONG = "（長すぎるため残していません）";
+
+export const byteLength = (text: string): number => new TextEncoder().encode(text).length;
 
 const RESULT_KEEP_MS = 60 * 60_000;
 const NOTIFY_MIN_MS = 60_000;
@@ -101,6 +110,8 @@ export type RunRow = {
   notify_due: number | null;
   /** pi に渡す前に落ちた。モデルは呼ばれていないので、聞き直されたら最初から走る */
   unsent: number;
+  /** 使う人が止めた。落ちて開き直しても、続きを走らせない */
+  halted: number;
 };
 
 export type Claim = { state: "new" } | { state: "conflict" } | { state: "exists"; row: RunRow };
@@ -298,6 +309,15 @@ export class RunLedger {
     return this.#db.run("update rt_run set unsent = 1 where request_id = ?", requestId);
   }
 
+  /** 止めたことを控える。もう締めてある回なら false */
+  async halt(requestId: string): Promise<boolean> {
+    const n = await this.#db.runCounted(
+      "update rt_run set halted = 1 where request_id = ? and status = 'running'",
+      requestId,
+    );
+    return n > 0;
+  }
+
   submitted(requestId: string, submissionId: number): Promise<void> {
     return this.#db.run(
       "update rt_run set submission_id = ? where request_id = ?",
@@ -327,29 +347,45 @@ export class RunLedger {
       await tx.run(
         `insert into rt_call (run_id, call_id, seq, name, input_json, result)
          values (?, ?, (select coalesce(max(seq), 0) + 1 from rt_call where run_id = ?), ?, ?, ?)
-         on conflict (run_id, call_id) do update set result = excluded.result`,
+         on conflict (run_id, call_id) do update set result = excluded.result, failed = 0`,
         run.runId,
         callId,
         run.runId,
         call.name,
         JSON.stringify(call.input ?? null),
-        call.result,
+        byteLength(call.result) > MAX_STORED_BYTES ? TOO_LONG : call.result,
       );
     });
   }
 
-  async callsOf(runId: string): Promise<(TraceCall & { callId: string })[]> {
+  recordFailure(run: { requestId: string; runId: string }, callId: string, a: ToolFailure): Promise<void> {
+    return this.#db.run(
+      `insert into rt_call (run_id, call_id, seq, name, input_json, result, failed)
+       select run_id, ?, (select coalesce(max(seq), 0) + 1 from rt_call where run_id = ?), ?, 'null', ?, 1
+       from rt_run where request_id = ? and status = 'running'
+       on conflict (run_id, call_id) do update set result = excluded.result, failed = 1`,
+      callId,
+      run.runId,
+      a.name,
+      a.reason,
+      run.requestId,
+    );
+  }
+
+  async callsOf(runId: string): Promise<(TraceCall & { callId: string; failed: boolean })[]> {
     const rows = await this.#db.all<{
       call_id: string;
       name: string;
       input_json: string;
       result: string;
-    }>("select call_id, name, input_json, result from rt_call where run_id = ? order by seq", runId);
+      failed: number;
+    }>("select call_id, name, input_json, result, failed from rt_call where run_id = ? order by seq", runId);
     return rows.map((r) => ({
       callId: r.call_id,
       name: r.name,
       input: JSON.parse(r.input_json) as unknown,
       result: r.result,
+      failed: r.failed === 1,
     }));
   }
 

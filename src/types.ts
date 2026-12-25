@@ -77,6 +77,9 @@ export type UsageNumbers = {
 
 export type TraceCall = { name: string; input: unknown; result: string };
 
+/** 投げた・時間切れになった道具 */
+export type ToolFailure = { name: string; reason: string };
+
 export type AskResult<S extends Shape> = {
   status: "ok" | "error" | "capped";
   answer: string | null;
@@ -88,6 +91,8 @@ export type AskResult<S extends Shape> = {
   calls: TraceCall[];
   /** 道具が断った回数 */
   refused: number;
+  /** calls には入らない。前の版で締めた回の控えには無い */
+  failures?: ToolFailure[];
   /** 上のモデルでやり直した回はそのモデル */
   retriedWith?: string;
   extra: S["extra"] | null;
@@ -131,6 +136,8 @@ export type Run<S extends Shape> = {
 
 export type ToolScope<S extends Shape> = Run<S> & {
   readonly callId: string;
+  /** 時間切れか、回が降ろされたときに切れる。外を呼ぶ fetch などに渡す */
+  readonly signal: AbortSignal;
   /** 書いた。この回はもう上のモデルでやり直さない */
   markWrote(): void;
   /** 道具の中で使った分を、この回に足す。往復に数えず、最後のモデルも替えない */
@@ -147,6 +154,8 @@ export type AgentTool<S extends Shape> = {
   /** 読むだけの道具。落ちたあとに走り直してよい */
   replay: boolean;
   executionMode?: "sequential";
+  /** これを過ぎたら待つのをやめ、失敗としてモデルに返す。無ければ5分。replay: false の道具なら、書いたものとして扱う */
+  timeoutMs?: number;
   /** 入力の検証・段・枠の判定もこの中でする。断りは {"refused": 理由} の文字列で返す */
   run(input: unknown, scope: ToolScope<S>): Promise<string | ToolContent[]>;
 };
