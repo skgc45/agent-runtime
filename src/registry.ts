@@ -11,9 +11,12 @@ import { z } from "zod";
 import type { Metering } from "./metering.ts";
 import { answerOf, type LiveRun } from "./run.ts";
 import type { RunLedger } from "./ledger.ts";
+import { log, reasonOf } from "./log.ts";
 import type { App, Shape, ToolContent, ToolScope } from "./types.ts";
 
 export const REFUSED = JSON.stringify({ refused: "この会話からは呼べません" });
+
+const TOOL_TIMEOUT_MS = 5 * 60_000;
 
 type Deps<S extends Shape> = {
   runs: ReadonlyMap<number, LiveRun<S>>;
@@ -31,6 +34,7 @@ function scopeOf<S extends Shape>(
   run: LiveRun<S>,
   callId: string,
   metering: Metering<S>,
+  signal: AbortSignal,
 ): ToolScope<S> {
   return {
     requestId: run.requestId,
@@ -45,11 +49,27 @@ function scopeOf<S extends Shape>(
       return run.calls;
     },
     callId,
+    signal,
     markWrote: () => {
       run.wrote = true;
     },
     addUsage: (usage) => metering.addTool(run, usage),
   };
+}
+
+/** 返らない道具を待ち続けない。約束は止められないので、signal を見ない道具は裏で動き続ける */
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let cut = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    cut = () => reject(signal.reason);
+    if (signal.aborted) cut();
+    else signal.addEventListener("abort", cut, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener("abort", cut);
+  }
 }
 
 /** 止めた回を pi から降ろす。要求の途中で切ると使用量が届かないので、応答と道具が終わってから */
@@ -71,20 +91,38 @@ export function piTools<S extends Shape>(
       parameters: schema as Schema,
       ...(tool.replay ? { replay: "safe" as const } : {}),
       ...(tool.executionMode ? { executionMode: tool.executionMode } : {}),
-      execute: async (args, api) => {
+      execute: async (args, api, context) => {
         const run = deps.runs.get(api.conversationId);
         if (!run) return { output: [{ type: "text", text: REFUSED }] };
         if (run.stopped !== null) return { output: [{ type: "text", text: REFUSED }] };
         run.doing.set(api.callId, name);
+        const limitMs = tool.timeoutMs ?? TOOL_TIMEOUT_MS;
+        const late = new AbortController();
+        const timer = setTimeout(
+          () => late.abort(new Error(`${name} が ${limitMs}ms で返らない`)),
+          limitMs,
+        );
+        const dropped = context.abortSignal;
+        const signal = dropped ? AbortSignal.any([dropped, late.signal]) : late.signal;
         try {
-          const output = await tool.run(args, scopeOf(run, api.callId, deps.metering));
+          const scope = scopeOf(run, api.callId, deps.metering, signal);
+          const output = await untilAborted((async () => tool.run(args, scope))(), signal);
           const call = { name, input: args as unknown, result: textOf(output) };
           run.record(api.callId, call);
           await deps.ledger.recordCall(run, api.callId, call, run.notes);
           return {
             output: typeof output === "string" ? [{ type: "text", text: output }] : output,
           };
+        } catch (cause) {
+          if (dropped?.aborted) throw cause;
+          if (late.signal.aborted && !tool.replay) run.wrote = true;
+          const failure = { name, reason: reasonOf(cause) };
+          log("agent.tool_failed", { runId: run.runId, ...failure });
+          run.fail(api.callId, failure);
+          await deps.ledger.recordFailure(run, api.callId, failure);
+          throw cause;
         } finally {
+          clearTimeout(timer);
           run.doing.delete(api.callId);
           haltIfIdle(run, () => deps.stop(api.conversationId, run));
         }

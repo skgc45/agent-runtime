@@ -14,7 +14,7 @@ import {
   type ToolRegistration,
   type Wake,
 } from "@earendil-works/pi-durable";
-import type { RunLedger, RunRow } from "./ledger.ts";
+import { byteLength, MAX_STORED_BYTES, type RunLedger, type RunRow, TOO_LONG } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
@@ -110,6 +110,11 @@ type Resumable<S extends Shape> = {
   conv: Conversation;
   submission: Submission;
 };
+
+type Found =
+  | { conv: Conversation; submission: Submission; settled: boolean }
+  | "unsent"
+  | undefined;
 
 type Attempt<S extends Shape> = { run: LiveRun<S>; verdict: Verdict<S> | Broken; renewed: boolean };
 
@@ -345,8 +350,8 @@ export class RuntimeCore<S extends Shape> {
 
   /** 次の要求と道具を出さずに締める。いま待っている応答と道具は、使用量を残すため終わりまで受ける。もう締めた回なら false。まだ届いていない回は、届いたときに締める */
   async stop(requestId: string): Promise<boolean> {
-    const row = await this.#o.ledger.run(requestId);
-    if (row && row.status !== "running") return false;
+    const { ledger } = this.#o;
+    if ((await ledger.run(requestId)) && !(await ledger.halt(requestId))) return false;
     const now = this.#now();
     for (const [id, at] of this.#halted) {
       if (at < now - HALT_KEEP_MS && !this.#live.has(id)) this.#halted.delete(id);
@@ -589,6 +594,7 @@ export class RuntimeCore<S extends Shape> {
     try {
       verdict = await run.gate.verdict(end);
       state = run.gate.state();
+      JSON.stringify(state);
     } catch (cause) {
       return this.#gateFailed(run, cause);
     }
@@ -647,6 +653,10 @@ export class RuntimeCore<S extends Shape> {
     if (!("broken" in verdict)) {
       try {
         last = (await run.gate.conclude?.(verdict, closing)) ?? verdict;
+        // 保存できない答えを締める所まで通すと、開き直すたびに同じ所で落ちる
+        if (byteLength(JSON.stringify([last.answer, last.extra])) > MAX_STORED_BYTES) {
+          throw new Error("答えが大きすぎて残せない");
+        }
       } catch (cause) {
         last = this.#gateFailed(run, cause);
       }
@@ -665,6 +675,7 @@ export class RuntimeCore<S extends Shape> {
         renewed: renewed || closing.retried,
         calls,
         refused: refusedCount(calls),
+        failures: run.failures,
         ...(retriedWith === undefined ? {} : { retriedWith }),
         extra: last.extra,
       },
@@ -680,10 +691,12 @@ export class RuntimeCore<S extends Shape> {
   ): Promise<AskResult<S>> {
     const { ledger, app } = this.#o;
     const result = { ...a, usage: await this.#metering.usageOf(a.runId) };
+    const stored = storable(result);
+    if (stored.calls !== result.calls) log("agent.calls_dropped", { runId: a.runId });
     const now = this.#now();
     const wrote = await ledger.finish(requestId, {
       status: result.status === "error" ? "error" : "done",
-      result,
+      result: stored,
       now,
       answer:
         app.keepTurns && result.status === "ok" && result.answer !== null
@@ -702,6 +715,7 @@ export class RuntimeCore<S extends Shape> {
       usd: result.usage.costUsd,
       calls: result.calls.map((c) => c.name).join(","),
       refused: result.refused,
+      failed: result.failures?.length ?? 0,
       ...app.logFields?.(result),
     });
     // 開く途中は外を呼ばない。次のアラームで届ける
@@ -770,9 +784,19 @@ export class RuntimeCore<S extends Shape> {
     const { ledger, app } = this.#o;
     const now = this.#now();
     for (const row of await ledger.running()) {
-      const found = await this.#find(row);
+      let found: Found;
+      try {
+        found = await this.#find(row);
+      } catch (cause) {
+        // 1つの回のために、ほかの会話まで開けなくしない。保存ごと壊れていれば、次の書き込みが投げて開き直しになる
+        if (cause instanceof SessionFailed) throw cause;
+        log("agent.recover_failed", { runId: row.run_id, reason: reasonOf(cause) });
+        await this.#interrupt(row);
+        continue;
+      }
       if (found === "unsent") {
-        await ledger.markUnsent(row.request_id);
+        // 止めた回は、聞き直されても走らせない
+        if (row.halted === 0) await ledger.markUnsent(row.request_id);
         await this.#interrupt(row);
         continue;
       }
@@ -792,9 +816,13 @@ export class RuntimeCore<S extends Shape> {
         continue;
       }
       run.session = await this.#sessionOf(found.conv);
+      if (row.halted === 1) run.stopped = { reason: "user", message: null };
       if (!found.settled) {
-        if (run.responses >= run.limits.maxTurns) run.stopped = { reason: "turns", message: null };
-        else if (await this.#metering.overCap(run)) run.stopped = { reason: "cap", message: null };
+        if (run.stopped === null && run.responses >= run.limits.maxTurns) {
+          run.stopped = { reason: "turns", message: null };
+        } else if (run.stopped === null && (await this.#metering.overCap(run))) {
+          run.stopped = { reason: "cap", message: null };
+        }
         if (run.stopped !== null) this.#abandoned.push(found.conv);
       }
       this.#recovered.push({ row, run, conv: found.conv, submission: found.submission });
@@ -821,7 +849,10 @@ export class RuntimeCore<S extends Shape> {
       limits: this.#o.app.limits(row.kind),
     });
     run.responses = row.responses;
-    for (const { callId, ...call } of calls) run.record(callId, call);
+    for (const { callId, failed, ...call } of calls) {
+      if (failed) run.fail(callId, { name: call.name, reason: call.result });
+      else run.record(callId, call);
+    }
     this.#enter(
       conv,
       run,
@@ -831,11 +862,7 @@ export class RuntimeCore<S extends Shape> {
     return run;
   }
 
-  async #find(
-    row: RunRow,
-  ): Promise<
-    { conv: Conversation; submission: Submission; settled: boolean } | "unsent" | undefined
-  > {
+  async #find(row: RunRow): Promise<Found> {
     const first = row.attempt !== RETRY_ATTEMPT;
     if (row.pi_conv === null) return first ? "unsent" : undefined;
     if (row.month !== monthOf(this.#prefix)) return undefined;
@@ -881,12 +908,16 @@ export class RuntimeCore<S extends Shape> {
 
   async #interrupt(row: RunRow): Promise<void> {
     await this.#o.ledger.deleteConversation(row.conv_key);
-    const calls = (await this.#o.ledger.callsOf(row.run_id)).map(({ callId: _, ...c }) => c);
+    const all = await this.#o.ledger.callsOf(row.run_id);
+    const calls = all.flatMap(({ name, input, result, failed }) =>
+      failed ? [] : [{ name, input, result }],
+    );
     await this.#finish(row.request_id, {
       ...emptyResult<S>(row.run_id),
       error: INTERRUPTED,
       calls,
       refused: refusedCount(calls),
+      failures: all.flatMap((c) => (c.failed ? [{ name: c.name, reason: c.result }] : [])),
     });
     log("agent.run_interrupted", { runId: row.run_id, kind: row.kind });
   }
@@ -921,6 +952,13 @@ const stopped = (s: Stop): End => ({ kind: "stopped", ...s });
 const historyOf = <S extends Shape>(a: AskInput<S>) =>
   typeof a.history === "function" ? a.history() : a.history;
 
+/** 保存の1行に入らない大きさなら、道具の入力と結果を省いた形にする。入らないまま書くと、締める所で落ち続ける */
+function storable<S extends Shape>(result: AskResult<S>): AskResult<S> {
+  if (byteLength(JSON.stringify(result)) <= MAX_STORED_BYTES) return result;
+  const calls = result.calls.map(({ name }) => ({ name, input: null, result: TOO_LONG }));
+  return { ...result, calls };
+}
+
 function emptyResult<S extends Shape>(runId: string): AskResult<S> {
   return {
     status: "error",
@@ -931,6 +969,7 @@ function emptyResult<S extends Shape>(runId: string): AskResult<S> {
     usage: totalsOf([]),
     calls: [],
     refused: 0,
+    failures: [],
     extra: null,
   };
 }

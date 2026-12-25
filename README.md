@@ -66,6 +66,7 @@ export class MyRuntime extends DurableObject<Env> {
 
 - `context`・`notes`・関門の `state()` は DO に保存されるので、JSON にできる値だけにする。関数や接続は持たせない
 - 書く道具は `replay: false` にし、書いたら `scope.markWrote()` を呼ぶ。呼んだ回は、上のモデルでやり直さない
+- 外を呼ぶ道具は `scope.signal` を `fetch` などに渡す。`timeoutMs`（省くと5分）を過ぎると失敗としてモデルに返るが、`signal` を見ない処理は裏で動き続ける。`replay: false` の道具が時間切れになった回は、書いたものとして扱う
 - `onSettled` は同じ回で2度来ることがある。`runId` で何度来ても同じ結果になるように書く
 - `progress` と `stop` は `requestId` だけで回を引き、誰の回かを見ない。番号に使う人のIDを入れるなどして、アプリが分ける
 - `alarm` を渡し忘れると、落ちた回の再開も通知の送り直しも動かない
