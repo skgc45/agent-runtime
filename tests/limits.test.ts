@@ -69,6 +69,43 @@ describe("要求の直前の上限", () => {
     expect(fake.bodies).toHaveLength(1);
   });
 
+  it("列で待つ間に時間を過ぎた回が、会話の文脈を消さない", async () => {
+    const fake = claude([says("一つめ"), says("三つめ")]);
+    const { rt } = host(app({ limits: limits({ deadlineMs: 10_000 }) }));
+    await rt.ask(ask({ text: "REMEMBER-ME" }));
+    const late = await rt.ask(ask({ requestId: "r2", now: Date.now() - 20_000 }));
+    expect(late.error).toBe("stopped: late");
+    expect((await rt.ask(ask({ requestId: "r3" }))).renewed).toBe(false);
+    expect(fake.bodies).toHaveLength(2);
+    expect(JSON.stringify(fake.bodies[1])).toContain("REMEMBER-ME");
+  });
+
+  it("上限を確かめている間に止めても、止めたことが消えない", async () => {
+    const fake = claude([calls("look"), says("届かない")]);
+    let stop = () => {};
+    let asked = 0;
+    const { rt } = host(
+      app({
+        tools: { look: tool(async () => "x") },
+        spend: {
+          // 1: 始め 2: 鍵 3: 応答のあと
+          block: async () => {
+            if (++asked === 3) {
+              stop();
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            return null;
+          },
+          roomForRetry: async () => true,
+        },
+      }),
+    );
+    stop = () => void rt.stop("r1");
+    const r = await rt.ask(ask({ toolNames: ["look"] }));
+    expect(r.error).toBe("stopped: user");
+    expect(fake.bodies).toHaveLength(1);
+  });
+
   it("アプリが許したやり直しの1本目は、額の上限を超えていても出す", async () => {
     const cut = { ...says("途中"), stop: "max_tokens" as const };
     const fake = claude([cut, says("やり直した答え")]);

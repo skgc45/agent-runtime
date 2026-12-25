@@ -513,8 +513,9 @@ export class RuntimeCore<S extends Shape> {
     run.session = await this.#sessionOf(conv);
     this.#enter(conv, run, a.gate ?? null, null);
     try {
-      if (this.#halted.has(a.requestId)) {
-        run.stopped = { reason: "user", message: null };
+      const late = run.attempt === 1 && run.late(this.#now());
+      if (late || this.#halted.has(a.requestId)) {
+        run.stopped = { reason: late ? "late" : "user", message: null };
         return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh !== undefined, unsent: true };
       }
       // 前のやり取りを付ける前に対応を書くと、ここまでに落ちたとき、空の会話の続きになる
