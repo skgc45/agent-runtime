@@ -10,7 +10,7 @@ import {
 import type { Schema } from "@earendil-works/pi-schema";
 import { z } from "zod";
 import type { Metering } from "./metering.ts";
-import { answerOf, type LiveRun } from "./run.ts";
+import { answerOf, type LiveRun, type Stop } from "./run.ts";
 import type { RunLedger } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import type { App, Shape, ToolContent, ToolScope } from "./types.ts";
@@ -141,7 +141,8 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
     beforeRequest: async (_, api, context) => {
       const run = runs.get(api.conversationId);
       if (!run) return undefined;
-      run.stopped ??= await metering.overLimit(run);
+      const over = await metering.overLimit(run);
+      run.stopped ??= over; // 待つ間に stop が入っていることがある
       const signal = context.abortSignal;
       if (run.stopped === null || !signal) return undefined;
       deps.stop(api.conversationId, run);
@@ -167,9 +168,10 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
       if (run.stopped !== null) return deps.stop(api.conversationId, run);
       const turnsSpent =
         message.stopReason === "toolUse" && run.responses >= run.limits.maxTurns;
-      run.stopped = turnsSpent
+      const reason: Stop | null = turnsSpent
         ? { reason: "turns", message: null }
         : await metering.stopReason(run);
+      run.stopped ??= reason;
       if (run.stopped !== null) deps.stop(api.conversationId, run);
     },
     onYield: async (message, api) => {

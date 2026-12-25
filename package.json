@@ -1,6 +1,6 @@
 {
   "name": "agent-runtime",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Durable Object の中で、落ちても続きから締まるエージェントの回を動かす",
   "license": "MIT",
   "type": "module",
