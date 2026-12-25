@@ -1,8 +1,9 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RunLedger } from "./ledger.ts";
 import type { LiveRun, Stop } from "./run.ts";
-import type { Shape, Spend, UsageNumbers, UsageTotals } from "./types.ts";
+import type { Block, Shape, Spend, UsageNumbers, UsageTotals } from "./types.ts";
 import { spentUsd, totalsOf, worstUsd } from "./usage.ts";
+import { within } from "./within.ts";
 
 const UNTRACKED = { runId: "untracked", kind: "unknown", attempt: 1 };
 
@@ -26,8 +27,12 @@ export class Metering<S extends Shape> {
 
   /** 断るときは投げる。鍵を渡す前に呼ぶ */
   async allow(): Promise<void> {
-    const hit = await this.#spend.block?.();
+    const hit = await this.#blocked();
     if (hit) throw new Error(hit.message);
+  }
+
+  async #blocked(): Promise<Block | null> {
+    return this.#spend.block ? within(this.#spend.block()) : null;
   }
 
   async reserve(
@@ -108,7 +113,7 @@ export class Metering<S extends Shape> {
   async stopReason(run: LiveRun<S>): Promise<Stop | null> {
     if (run.late(this.#now())) return { reason: "late", message: null };
     if (await this.overCap(run)) return { reason: "cap", message: null };
-    const hit = await this.#spend.block?.();
+    const hit = await this.#blocked();
     return hit ? { reason: "spend", message: hit.message } : null;
   }
 }

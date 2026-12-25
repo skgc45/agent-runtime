@@ -14,7 +14,7 @@ import {
   type ToolRegistration,
   type Wake,
 } from "@earendil-works/pi-durable";
-import { byteLength, MAX_STORED_BYTES, type RunLedger, type RunRow, TOO_LONG } from "./ledger.ts";
+import { byteLength, type ConvRow, MAX_STORED_BYTES, type RunLedger, type RunRow, TOO_LONG } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
@@ -25,6 +25,7 @@ import type {
   App,
   AskInput,
   AskResult,
+  Block,
   Closing,
   End,
   Progress,
@@ -34,6 +35,7 @@ import type {
   Verdict,
 } from "./types.ts";
 import { totalsOf } from "./usage.ts";
+import { within } from "./within.ts";
 
 export type CoreOptions<S extends Shape> = {
   app: App<S>;
@@ -275,7 +277,7 @@ export class RuntimeCore<S extends Shape> {
   async #conversation(
     a: AskInput<S>,
     now: number,
-  ): Promise<{ conv: Conversation; fresh: boolean }> {
+  ): Promise<{ conv: Conversation; fresh?: ConvRow }> {
     const { ledger, app } = this.#o;
     const { defaultModel, customCaps } = app.models;
     const row = a.once ? undefined : await ledger.conversation(a.conversationId);
@@ -284,7 +286,7 @@ export class RuntimeCore<S extends Shape> {
       const conv = await this.#harness.conversation(row.piId as ConversationId, ctx);
       if (conv) {
         await ledger.putConversation({ ...row, lastAt: now });
-        return { conv, fresh: false };
+        return { conv };
       }
     }
     const conv = await this.#harness.createConversation(
@@ -302,16 +304,8 @@ export class RuntimeCore<S extends Shape> {
       },
       ctx,
     );
-    if (!a.once) {
-      await ledger.putConversation({
-        id: a.conversationId,
-        piId: conv.id,
-        prefix: this.#prefix,
-        shape,
-        lastAt: now,
-      });
-    }
-    return { conv, fresh: true };
+    const { id: piId } = conv;
+    return { conv, fresh: { id: a.conversationId, piId, prefix: this.#prefix, shape, lastAt: now } };
   }
 
   async ask(a: AskInput<S>): Promise<AskResult<S>> {
@@ -419,7 +413,7 @@ export class RuntimeCore<S extends Shape> {
       if (this.#closed) throw new Error("閉じています");
       await this.#rotate(now);
       await this.#o.onActivity?.();
-      const blocked = await this.#o.app.spend.block?.(this.#liveRun(a, now, runId, 1));
+      const blocked = await within(this.#blockOf(this.#liveRun(a, now, runId, 1)));
       if (blocked) {
         return await this.#finish(a.requestId, {
           ...emptyResult<S>(runId),
@@ -496,7 +490,7 @@ export class RuntimeCore<S extends Shape> {
   async #attempt(a: AskInput<S>, run: LiveRun<S>): Promise<Attempt<S> | undefined> {
     const { ledger, app } = this.#o;
     const { conv, fresh } = await this.#conversation(a, run.now);
-    const history = fresh ? await historyOf(a) : undefined;
+    const history = fresh ? await within(historyOf(a)) : undefined;
     const begun =
       run.attempt === RETRY_ATTEMPT
         ? await ledger.beginRetry(a.requestId, {
@@ -519,8 +513,10 @@ export class RuntimeCore<S extends Shape> {
     try {
       if (this.#halted.has(a.requestId)) {
         run.stopped = { reason: "user", message: null };
-        return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh, unsent: true };
+        return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh !== undefined, unsent: true };
       }
+      // 前のやり取りを付ける前に対応を書くと、ここまでに落ちたとき、空の会話の続きになる
+      if (fresh && !a.once) await ledger.putConversation(fresh);
       const content = [history, a.preface, a.text].filter(Boolean).join("\n\n");
       const submission = await conv
         .submit({ type: "input", content, requestId: a.requestId }, ctx)
@@ -531,7 +527,7 @@ export class RuntimeCore<S extends Shape> {
         });
       try {
         await ledger.submitted(a.requestId, submission.id);
-        return { run, verdict: await this.#await(conv, submission, run), renewed: fresh };
+        return { run, verdict: await this.#await(conv, submission, run), renewed: fresh !== undefined };
       } catch (cause) {
         throw new AfterSubmit(cause);
       }
@@ -546,11 +542,15 @@ export class RuntimeCore<S extends Shape> {
     if (run.late(this.#now())) return "late";
     const usage = await this.#metering.usageOf(run.runId);
     try {
-      return (await this.#o.app.spend.roomForRetry(run, usage)) ? null : "cap";
+      return (await within(this.#o.app.spend.roomForRetry(run, usage))) ? null : "cap";
     } catch (cause) {
       log("agent.spend_failed", { runId: run.runId, reason: reasonOf(cause) });
       return "cap";
     }
+  }
+
+  async #blockOf(run?: LiveRun<S>): Promise<Block | null> {
+    return (await this.#o.app.spend.block?.(run)) ?? null;
   }
 
   /** 道具とフックが、この会話からこの回を引けるようにする */
@@ -614,7 +614,7 @@ export class RuntimeCore<S extends Shape> {
     let verdict: Verdict<S> | Broken;
     let state: S["gateState"];
     try {
-      verdict = await run.gate.verdict(end);
+      verdict = await within(run.gate.verdict(end));
       state = run.gate.state();
       JSON.stringify(state);
     } catch (cause) {
@@ -650,7 +650,7 @@ export class RuntimeCore<S extends Shape> {
       return { kind: "answer", answer: answerOf(entry?.model?.[0]) };
     }
     if (run.modelError !== null && KEY_READ_FAILED.test(run.modelError)) {
-      const blocked = await this.#o.app.spend.block?.().catch((cause: unknown) => {
+      const blocked = await within(this.#blockOf()).catch((cause: unknown) => {
         log("agent.spend_failed", { runId: run.runId, reason: reasonOf(cause) });
         return null;
       });
@@ -674,7 +674,7 @@ export class RuntimeCore<S extends Shape> {
     let last = verdict;
     if (!("broken" in verdict)) {
       try {
-        last = (await run.gate.conclude?.(verdict, closing)) ?? verdict;
+        last = run.gate.conclude ? await within(run.gate.conclude(verdict, closing)) : verdict;
         // 保存できない答えを締める所まで通すと、開き直すたびに同じ所で落ちる
         if (byteLength(JSON.stringify([last.answer, last.extra])) > MAX_STORED_BYTES) {
           throw new Error("答えが大きすぎて残せない");
@@ -875,6 +875,7 @@ export class RuntimeCore<S extends Shape> {
       once: row.once === 1,
     });
     run.responses = row.responses;
+    run.gateError = row.gate_error;
     for (const { callId, failed, ...call } of calls) {
       if (failed) run.fail(callId, { name: call.name, reason: call.result });
       else run.record(callId, call);
@@ -961,22 +962,9 @@ export class RuntimeCore<S extends Shape> {
   }
 }
 
-/** 返らない約束を待ち続けない */
-async function within<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${ms}ms で返らない`)), ms);
-  });
-  try {
-    return await Promise.race([work, late]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 const stopped = (s: Stop): End => ({ kind: "stopped", ...s });
 
-const historyOf = <S extends Shape>(a: AskInput<S>) =>
+const historyOf = async <S extends Shape>(a: AskInput<S>) =>
   typeof a.history === "function" ? a.history() : a.history;
 
 /** 保存の1行に入らない大きさなら、道具の入力と結果を省いた形にする。入らないまま書くと、締める所で落ち続ける */

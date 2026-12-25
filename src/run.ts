@@ -29,7 +29,7 @@ export class LiveRun<S extends Shape> implements Run<S> {
   stopped: Stop | null = null;
   modelError: string | null = null;
   /** review が投げた。pi は例外を飲み込んで答えを通すので、締めるときに失敗にする */
-  gateError: unknown = null;
+  gateError: string | null = null;
   /** pi がこの会話の要求に付ける番号。要約の要求から回を引くのに使う */
   session: string | null = null;
   /** モデルの応答を待っている */
