@@ -437,16 +437,19 @@ export class RuntimeCore<S extends Shape> {
         });
       }
       log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.retry) });
-      if (!a.once) await this.#o.ledger.deleteConversation(a.conversationId);
+      const kept = a.once ? undefined : await this.#o.ledger.conversation(a.conversationId);
+      if (kept) await this.#o.ledger.deleteConversation(a.conversationId);
       const second = await this.#attempt(
         { ...a, ...retry },
         this.#liveRun(a, now, runId, RETRY_ATTEMPT),
       ).catch((cause: unknown) => {
-        if (this.#closed || cause instanceof AfterSubmit || cause instanceof SessionFailed) throw cause;
+        if (this.#closed || cause instanceof AfterSubmit || this.#sessionFailed(cause)) throw cause;
         log("agent.retry_failed", { runId, reason: reasonOf(cause) });
         return "unstarted" as const;
       });
       if (second === "unstarted") {
+        // 1回目の答えを返すなら、その会話を続けられるようにする
+        if (kept && first.verdict.status === "ok") await this.#o.ledger.putConversation(kept);
         return await this.#conclude(first, {
           retried: false,
           blocked: "unstarted",
@@ -464,7 +467,7 @@ export class RuntimeCore<S extends Shape> {
       const reason = cause instanceof AfterSubmit ? cause.cause : cause;
       if (this.#closed) throw reason;
       // SessionFailed のままでは、開き直すまでどの回も始められない
-      if (submitted || cause instanceof AfterSubmit || cause instanceof SessionFailed) {
+      if (submitted || cause instanceof AfterSubmit || this.#sessionFailed(cause)) {
         this.#o.onBroken?.(reason);
         throw reason;
       }
@@ -472,6 +475,17 @@ export class RuntimeCore<S extends Shape> {
       return await this.#finish(a.requestId, { ...emptyResult<S>(runId), error: NOT_STARTED });
     } finally {
       await this.#leave();
+    }
+  }
+
+  /** 保存に失敗した当の呼び出しには元の例外が返り、SessionFailed になるのは次の呼び出しから */
+  #sessionFailed(cause: unknown): boolean {
+    if (cause instanceof SessionFailed) return true;
+    try {
+      this.#harness.wake();
+      return false;
+    } catch {
+      return true;
     }
   }
 
