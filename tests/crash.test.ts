@@ -163,3 +163,63 @@ it.each(Object.entries(scenes))(
   },
   60_000,
 );
+
+const halts = Object.entries(scenes)
+  .filter(([name]) => name !== "会話の要約")
+  .flatMap(([name, scene]) => [
+    { how: "stop" as const, name, scene },
+    { how: "late" as const, name, scene },
+  ]);
+
+it.each(halts)("どこで止まっても、結果は1つに決まり、次の回が続く: $how $name", async ({ how, scene }) => {
+  const bad: string[] = [];
+  let at = 0;
+  for (; at < 1000; at++) {
+    vi.setSystemTime(Date.UTC(2026, 10, 23, 3, 0, 0));
+    const s = sqlStorage();
+    const open = (fetch: typeof globalThis.fetch, store = s) => {
+      const write = tool(async () => "書いた", { replay: false });
+      const tools = { write, look: tool(async () => "見た") };
+      const limits = () => ({ maxTurns: 8, capUsd: null, deadlineMs: 600_000 });
+      const base = app({ gate: weak, tools, limits });
+      return host({ ...base, models: { ...base.models, fetch } }, store).rt;
+    };
+    const q = { toolNames: ["write", "look"], history: "HISTORY" };
+    await open(claudeFetch(scene.before).fetch).ask(ask({ ...q, requestId: "r0", text: "REMEMBER-ME" }));
+
+    const fake = claudeFetch(scene.replies);
+    let ops = 0;
+    let sent = -1;
+    const { sql } = s.storage;
+    const storage = {
+      ...s.storage,
+      sql: {
+        exec(query: string, ...p: (string | number | null)[]) {
+          if (ops++ === at) {
+            sent = fake.bodies.length;
+            if (how === "stop") void rt.stop("r1");
+            else vi.setSystemTime(Date.now() + 700_000);
+          }
+          return sql.exec(query, ...p);
+        },
+      },
+    };
+    const rt = open(fake.fetch, { ...s, storage });
+    const input = ask({ ...q, ...scene.over });
+    const r = await rt.ask(input);
+    if (sent < 0) break;
+
+    const note = (what: string) => bad.push(`${at}: ${what}`);
+    if (r.status !== "ok" && r.error !== `stopped: ${how === "stop" ? "user" : "late"}`) note(`${r.error}`);
+    if (r.retriedWith && fake.bodies.length < 3) note("上のモデルを呼ばずに retriedWith");
+    expect(await rt.ask(input)).toEqual(r);
+
+    const next = claudeFetch([says("続き")]);
+    const after = await open(next.fetch).ask(ask({ ...q, requestId: "r2", now: Date.now() }));
+    if (after.answer !== "続き") note(`次の回 ${after.error}`);
+    if (r.status === "ok" && r.answer !== "上の答え" && after.renewed) note("会話が切れた");
+  }
+  expect(bad).toEqual([]);
+  expect(at).toBeGreaterThan(50);
+  expect(at).toBeLessThan(1000);
+}, 60_000);
