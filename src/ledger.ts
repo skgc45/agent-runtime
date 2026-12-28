@@ -84,6 +84,15 @@ export const TOO_LONG = "（長すぎるため残していません）";
 /** afterTool を通す前に回が終わった道具の結果 */
 export const UNHOOKED = "（仕上げる前に止まったため残していません）";
 
+/** 1件が読めないために、保存ごと開けなくしない */
+const inputOf = (json: string): unknown => {
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+};
+
 export const byteLength = (text: string): number => new TextEncoder().encode(text).length;
 
 const RESULT_KEEP_MS = 60 * 60_000;
@@ -484,7 +493,7 @@ export class RunLedger {
     return rows.map((r) => ({
       callId: r.call_id,
       name: r.name,
-      input: JSON.parse(r.input_json) as unknown,
+      input: inputOf(r.input_json),
       result: r.result,
       failed: r.failed === 1,
       unhooked: r.unhooked === 1,
