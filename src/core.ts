@@ -830,8 +830,8 @@ export class RuntimeCore<S extends Shape> {
     if (this.#closed || row.notify_due === null) return;
     // 口を外した版で開いたとき。予定を残すとアラームが鳴り続ける
     if (!app.onSettled || row.result_json === null) return ledger.settled(row);
-    const result = JSON.parse(row.result_json) as AskResult<S>;
     try {
+      const result = JSON.parse(row.result_json) as AskResult<S>;
       const told = app.onSettled({
         runId: row.run_id,
         kind: row.kind,
