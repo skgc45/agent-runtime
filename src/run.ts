@@ -1,3 +1,5 @@
+import { UNHOOKED } from "./ledger.ts";
+import { isRefusal } from "./refusal.ts";
 import type {
   Answer,
   Gate,
@@ -6,6 +8,7 @@ import type {
   Shape,
   StopReason,
   ToolFailure,
+  ToolUse,
   TraceCall,
 } from "./types.ts";
 
@@ -38,6 +41,12 @@ export class LiveRun<S extends Shape> implements Run<S> {
   asking = false;
   /** 動いている道具の名前。callId で引く */
   readonly doing = new Map<string, string>();
+  /** 控えたが、afterTool をまだ通していない道具 */
+  readonly unhooked = new Set<string>();
+  /** beforeTool を通し、これから走らせる道具 */
+  readonly cleared = new Set<string>();
+  /** beforeTool が投げ、走らせなかった道具 */
+  readonly blocked = new Map<string, { use: ToolUse; cause: unknown }>();
   readonly #calls = new Map<string, TraceCall>();
   readonly #failures = new Map<string, ToolFailure>();
 
@@ -60,11 +69,15 @@ export class LiveRun<S extends Shape> implements Run<S> {
   }
 
   get calls(): TraceCall[] {
-    return [...this.#calls.values()];
+    return [...this.#calls].map(([id, call]) =>
+      this.unhooked.has(id) ? { ...call, result: UNHOOKED } : call,
+    );
   }
 
   /** 落ちたあとに走り直した道具は、同じ callId で置き換わる */
-  record(callId: string, call: TraceCall): void {
+  record(callId: string, call: TraceCall, unhooked = false): void {
+    if (unhooked) this.unhooked.add(callId);
+    else this.unhooked.delete(callId);
     this.#calls.set(callId, call);
     this.#failures.delete(callId);
   }
@@ -108,4 +121,4 @@ export const answerOf = (message: Message | undefined): Answer =>
     : { text: "", stopReason: "missing" };
 
 export const refusedCount = (calls: TraceCall[]): number =>
-  calls.filter((c) => c.result.startsWith('{"refused"')).length;
+  calls.filter((c) => isRefusal(c.result)).length;

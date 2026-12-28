@@ -156,9 +156,17 @@ export type AgentTool<S extends Shape> = {
   executionMode?: "sequential";
   /** これを過ぎたら待つのをやめ、失敗としてモデルに返す。無ければ5分。replay: false の道具なら、書いたものとして扱う */
   timeoutMs?: number;
-  /** 入力の検証・段・枠の判定もこの中でする。断りは {"refused": 理由} の文字列で返す */
+  /** 入力の検証・段・枠の判定もこの中でする。断りは ToolRefusal を投げるか、{"refused": 理由} の文字列で返す */
   run(input: unknown, scope: ToolScope<S>): Promise<string | ToolContent[]>;
 };
+
+/** フックに渡る、道具の1回の呼び出し */
+export type ToolUse = { readonly name: string; readonly input: unknown; readonly replay: boolean };
+
+export type ToolOutcome =
+  | { kind: "ok" | "refused"; output: string | ToolContent[]; ms: number }
+  /** 投げた・時間切れになった */
+  | { kind: "failed"; reason: string; ms: number };
 
 export type Limits = {
   maxTurns: number;
@@ -264,6 +272,19 @@ export type ModelOptions = {
 export type App<S extends Shape> = {
   models: ModelOptions;
   tools: Record<string, AgentTool<S>>;
+  /** 道具ごとに、走らせる前に呼ばれる。理由を返すか ToolRefusal を投げると、走らせずに断る。ほかの例外でも走らせず、道具の失敗にする */
+  beforeTool?(use: ToolUse, scope: ToolScope<S>): Promise<string | undefined>;
+  /**
+   * 終わった・断った・失敗した道具ごとに呼ばれる。返した値がモデルに渡り、calls に残る（失敗なら、モデルに見せる文だけが替わる）。
+   * 投げたときは元の結果をそのまま渡すので、通してよいかの判定には使わない。
+   * 途中で落ちると、開き直してからもう一度呼ばれる。
+   * 開き直した・走らせなかった書く道具では、ms は 0
+   */
+  afterTool?(
+    use: ToolUse,
+    outcome: ToolOutcome,
+    scope: ToolScope<S>,
+  ): Promise<string | ToolContent[] | undefined>;
   limits(kind: S["kind"]): Limits;
   gate(spec: S["gateSpec"] | null, run: GateRun<S>, state: S["gateState"] | null): Gate<S>;
   spend: Spend<S>;

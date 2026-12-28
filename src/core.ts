@@ -14,7 +14,7 @@ import {
   type ToolRegistration,
   type Wake,
 } from "@earendil-works/pi-durable";
-import { byteLength, type ConvRow, MAX_STORED_BYTES, type RunLedger, type RunRow, TOO_LONG } from "./ledger.ts";
+import { byteLength, type ConvRow, MAX_STORED_BYTES, type RunLedger, type RunRow, TOO_LONG, UNHOOKED } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
@@ -195,6 +195,7 @@ export class RuntimeCore<S extends Shape> {
       },
     );
     const built = buildRegistry<S>(o.app.tools, {
+      hooks: o.app,
       runs: this.#runs,
       ledger: o.ledger,
       metering: this.#metering,
@@ -938,9 +939,9 @@ export class RuntimeCore<S extends Shape> {
     });
     run.responses = row.responses;
     run.gateError = row.gate_error;
-    for (const { callId, failed, ...call } of calls) {
+    for (const { callId, failed, unhooked, ...call } of calls) {
       if (failed) run.fail(callId, { name: call.name, reason: call.result });
-      else run.record(callId, call);
+      else run.record(callId, call, unhooked);
     }
     this.#enter(
       conv,
@@ -1006,8 +1007,8 @@ export class RuntimeCore<S extends Shape> {
     // pi に届いていない回は会話に何も残していない。同じ会話の前の回が、まだ使っていることがある
     if (row.pi_conv !== null && row.once === 0 && !keep) await this.#o.ledger.deleteConversation(row.conv_key);
     const all = await this.#o.ledger.callsOf(row.run_id);
-    const calls = all.flatMap(({ name, input, result, failed }) =>
-      failed ? [] : [{ name, input, result }],
+    const calls = all.flatMap(({ name, input, result, failed, unhooked }) =>
+      failed ? [] : [{ name, input, result: unhooked ? UNHOOKED : result }],
     );
     await this.#finish(row.request_id, {
       ...emptyResult<S>(row.run_id),
