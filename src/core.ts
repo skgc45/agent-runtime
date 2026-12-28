@@ -19,7 +19,7 @@ import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
 import { monthOf, monthPrefix, prefixOfMonth } from "./prefix.ts";
-import { buildRegistry, haltIfIdle } from "./registry.ts";
+import { buildRegistry, haltIfIdle, untilAborted } from "./registry.ts";
 import { answerOf, LiveRun, refusedCount, type Stop } from "./run.ts";
 import type {
   App,
@@ -99,6 +99,16 @@ export const NOT_STARTED = "始められませんでした";
 export const GATE_BROKEN = "答えを確かめられませんでした";
 const SETTLE_TIMEOUT_MS = 30_000;
 
+/** 上のモデルに送る前に、やり直しをやめた */
+class RetryCut extends Error {
+  readonly blocked: RetryBlock;
+
+  constructor(blocked: RetryBlock) {
+    super("retry cut");
+    this.blocked = blocked;
+  }
+}
+
 /** pi に渡したあとの失敗。続きは開き直して締める */
 class AfterSubmit extends Error {
   constructor(cause: unknown) {
@@ -157,7 +167,7 @@ export class RuntimeCore<S extends Shape> {
     this.#models = runtimeModels(
       o.app.models,
       () => this.#metering.allow(),
-      async (session, send) => {
+      async (session, signal, send) => {
         const live = [...this.#runs].find(([, r]) => r.session === session);
         if (!live) {
           const message = await send();
@@ -165,9 +175,17 @@ export class RuntimeCore<S extends Shape> {
           return message;
         }
         const [id, run] = live;
+        const over = await this.#metering.stopReason(run);
+        run.stopped ??= over;
+        if (run.stopped !== null && signal) {
+          void this.#stopRun(id, run);
+          return untilAborted(new Promise<never>(() => {}), signal);
+        }
         run.asking = true;
         try {
           const message = await send();
+          // 鍵の前で断られた。ほかの失敗は、要約が要ることになった元の失敗を残す
+          if (KEY_READ_FAILED.test(message.errorMessage ?? "")) run.modelError = message.errorMessage ?? null;
           await this.#metering.addSummary(run, message);
           return message;
         } finally {
@@ -240,6 +258,8 @@ export class RuntimeCore<S extends Shape> {
   }
 
   resume(): void {
+    // 閉じた Harness は動かせない。開き直したあとは、その回が自分で走らせる
+    if (this.#rotating) return;
     for (const conv of this.#abandoned.splice(0)) this.#abort(conv);
     this.#harness.resume();
     for (const r of this.#recovered.splice(0)) this.#resumeRun(r);
@@ -280,10 +300,12 @@ export class RuntimeCore<S extends Shape> {
   async #conversation(
     a: AskInput<S>,
     now: number,
+    attempt: number,
   ): Promise<{ conv: Conversation; fresh?: ConvRow }> {
     const { ledger, app } = this.#o;
     const { defaultModel, customCaps } = app.models;
-    const row = a.once ? undefined : await ledger.conversation(a.conversationId);
+    const again = attempt === RETRY_ATTEMPT;
+    const row = a.once || again ? undefined : await ledger.conversation(a.conversationId);
     const shape = await shapeOf(a, defaultModel);
     if (row && row.prefix === this.#prefix && row.shape === shape) {
       const conv = await this.#harness.conversation(row.piId as ConversationId, ctx);
@@ -439,26 +461,28 @@ export class RuntimeCore<S extends Shape> {
       }
       log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.retry) });
       const kept = a.once ? undefined : await this.#o.ledger.conversation(a.conversationId);
-      if (kept) await this.#o.ledger.deleteConversation(a.conversationId);
+      await this.#o.ledger.markRetrying(a.requestId);
       const second = await this.#attempt(
         { ...a, ...retry },
         this.#liveRun(a, now, runId, RETRY_ATTEMPT),
       ).catch((cause: unknown) => {
         if (this.#closed || cause instanceof AfterSubmit || this.#sessionFailed(cause)) throw cause;
+        if (cause instanceof RetryCut) return cause.blocked;
         log("agent.retry_failed", { runId, reason: reasonOf(cause) });
         return "unstarted" as const;
       });
-      if (second === "unstarted") {
+      const cut = typeof second === "string" ? second : second && unasked(second.run);
+      if (cut) {
         // 1回目の答えを返すなら、その会話を続けられるようにする
         if (kept && first.verdict.status === "ok") await this.#o.ledger.putConversation(kept);
         return await this.#conclude(first, {
           retried: false,
-          blocked: "unstarted",
+          blocked: cut,
           first: null,
           recovered: false,
         });
       }
-      if (!second) return await this.#closedResult(a.requestId, runId);
+      if (!second || typeof second === "string") return await this.#closedResult(a.requestId, runId);
       return await this.#conclude(
         second,
         { retried: true, blocked: null, first: first.verdict, recovered: false },
@@ -518,8 +542,13 @@ export class RuntimeCore<S extends Shape> {
   /** 1回の試行。先に締められていた回（長く動かず止めた回）なら undefined */
   async #attempt(a: AskInput<S>, run: LiveRun<S>): Promise<Attempt<S> | undefined> {
     const { ledger, app } = this.#o;
-    const { conv, fresh } = await this.#conversation(a, run.now);
+    const { conv, fresh } = await this.#conversation(a, run.now, run.attempt);
     const history = fresh ? await within(historyOf(a)) : undefined;
+    const cut = (): "late" | "user" | null =>
+      run.late(this.#now()) ? "late" : this.#halted.has(a.requestId) ? "user" : null;
+    // beginRetry は1回目の道具の控えを消すので、その前に見る
+    const early = run.attempt === RETRY_ATTEMPT ? cut() : null;
+    if (early) throw new RetryCut(early === "late" ? "late" : "unstarted");
     const begun =
       run.attempt === RETRY_ATTEMPT
         ? await ledger.beginRetry(a.requestId, {
@@ -540,9 +569,10 @@ export class RuntimeCore<S extends Shape> {
     run.session = await this.#sessionOf(conv);
     this.#enter(conv, run, a.gate ?? null, null);
     try {
-      const late = run.attempt === 1 && run.late(this.#now());
-      if (late || this.#halted.has(a.requestId)) {
-        run.stopped = { reason: late ? "late" : "user", message: null };
+      const reason = cut();
+      if (reason !== null) {
+        if (run.attempt === RETRY_ATTEMPT) throw new RetryCut(reason === "late" ? "late" : "unstarted");
+        run.stopped = { reason, message: null };
         return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh !== undefined, unsent: true };
       }
       // 前のやり取りを付ける前に対応を書くと、ここまでに落ちたとき、空の会話の続きになる
@@ -556,7 +586,7 @@ export class RuntimeCore<S extends Shape> {
           throw cause;
         });
       try {
-        await ledger.submitted(a.requestId, submission.id);
+        await ledger.submitted(run, submission.id);
         return { run, verdict: await this.#await(conv, submission, run), renewed: fresh !== undefined };
       } catch (cause) {
         throw new AfterSubmit(cause);
@@ -808,7 +838,7 @@ export class RuntimeCore<S extends Shape> {
         context: JSON.parse(row.context_json ?? "{}") as S["context"],
         status: result.status,
         error: result.error,
-        usage: totalsOf(await ledger.usageOf(row.run_id)),
+        usage: result.usage,
         startedAt: row.started_at,
         ...(result.retriedWith === undefined ? {} : { retriedWith: result.retriedWith }),
       });
@@ -836,10 +866,14 @@ export class RuntimeCore<S extends Shape> {
   async #recover(): Promise<void> {
     const { ledger, app } = this.#o;
     const now = this.#now();
-    for (const row of await ledger.running()) {
+    for (let row of await ledger.running()) {
       let found: Found;
       try {
         found = await this.#find(row);
+        if (!found && row.first_json !== null) {
+          row = await ledger.undoRetry(row);
+          found = await this.#find(row);
+        }
       } catch (cause) {
         // 1つの回のために、ほかの会話まで開けなくしない。保存ごと壊れていれば、次の書き込みが投げて開き直しになる
         if (cause instanceof SessionFailed) throw cause;
@@ -850,7 +884,7 @@ export class RuntimeCore<S extends Shape> {
       if (found === "unsent") {
         // 止めた回は、聞き直されても走らせない
         if (row.halted === 0) await ledger.markUnsent(row.request_id);
-        await this.#interrupt(row);
+        await this.#interrupt(row, await this.#continues(row));
         continue;
       }
       if (!found || row.started_at < now - STALE_MS) {
@@ -869,7 +903,9 @@ export class RuntimeCore<S extends Shape> {
         continue;
       }
       run.session = await this.#sessionOf(found.conv);
-      if (row.halted === 1) run.stopped = { reason: "user", message: null };
+      // やり直しの準備中に止めた回は、1回目の答えがもう出ている
+      const answered = row.retrying === 1 && row.attempt !== RETRY_ATTEMPT && found.settled;
+      if (row.halted === 1 && !answered) run.stopped = { reason: "user", message: null };
       if (!found.settled) {
         if (run.stopped === null && run.responses >= run.limits.maxTurns) {
           run.stopped = { reason: "turns", message: null };
@@ -960,9 +996,16 @@ export class RuntimeCore<S extends Shape> {
     result.catch((cause) => log("agent.recover_failed", { runId: row.run_id, reason: reasonOf(cause) }));
   }
 
-  async #interrupt(row: RunRow): Promise<void> {
+  /** pi に届かなかった回のあとも、会話を続けてよいか。この回が作ったばかりの空の会話なら続けない */
+  async #continues(row: RunRow): Promise<boolean> {
+    const { ledger } = this.#o;
+    const kept = await ledger.conversation(row.conv_key);
+    return kept?.piId !== row.pi_conv || (await ledger.sharesConversation(row));
+  }
+
+  async #interrupt(row: RunRow, keep = false): Promise<void> {
     // pi に届いていない回は会話に何も残していない。同じ会話の前の回が、まだ使っていることがある
-    if (row.pi_conv !== null && row.once === 0) await this.#o.ledger.deleteConversation(row.conv_key);
+    if (row.pi_conv !== null && row.once === 0 && !keep) await this.#o.ledger.deleteConversation(row.conv_key);
     const all = await this.#o.ledger.callsOf(row.run_id);
     const calls = all.flatMap(({ name, input, result, failed, unhooked }) =>
       failed ? [] : [{ name, input, result: unhooked ? UNHOOKED : result }],
@@ -979,6 +1022,7 @@ export class RuntimeCore<S extends Shape> {
 
   /** 30分たっても終わらない回を止める */
   async expire(): Promise<void> {
+    await this.#rotating?.catch(() => {});
     const limit = this.#now() - STALE_MS;
     for (const row of await this.#o.ledger.running()) {
       if (row.started_at >= limit) continue;
@@ -988,6 +1032,10 @@ export class RuntimeCore<S extends Shape> {
     }
   }
 }
+
+/** 上のモデルに1本も出さないまま止まったやり直しなら、その理由 */
+const unasked = <S extends Shape>({ stopped, asked }: LiveRun<S>): RetryBlock | null =>
+  stopped === null || asked ? null : stopped.reason === "late" ? "late" : "unstarted";
 
 const stopped = (s: Stop): End => ({ kind: "stopped", ...s });
 

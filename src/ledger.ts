@@ -69,6 +69,8 @@ const ADDED: Record<string, Record<string, string>> = {
     unsent: "integer not null default 0",
     halted: "integer not null default 0",
     gate_error: "text",
+    retrying: "integer not null default 0",
+    first_json: "text",
   },
   rt_call: { failed: "integer not null default 0", unhooked: "integer not null default 0" },
   usage_event: { source: "text not null default 'model'" },
@@ -118,7 +120,18 @@ export type RunRow = {
   halted: number;
   /** review が投げた理由。開き直しても、確かめていない答えを通さない */
   gate_error: string | null;
+  /** 1回目の判定が済み、やり直しの準備に入った */
+  retrying: number;
+  /** やり直しが pi に届くまで取っておく、1回目の控え（FirstTry） */
+  first_json: string | null;
 };
+
+type FirstTry = Pick<RunRow, "pi_conv" | "submission_id" | "responses" | "notes_json" | "gate_state"> & {
+  conversation: ConvRow | null;
+};
+
+/** やり直しが届くまで、1回目の道具の控えを置いておく run_id */
+const firstCalls = (runId: string): string => `${runId}:first`;
 
 export type Claim = { state: "new" } | { state: "conflict" } | { state: "exists"; row: RunRow };
 
@@ -149,6 +162,26 @@ async function addTurn(tx: SqlExec, a: NewTurn): Promise<void> {
   );
 }
 
+async function conversationOf(db: SqlExec, id: string): Promise<ConvRow | undefined> {
+  const r = await db.get<{ pi_id: number; prefix: string; shape: string; last_at: number }>(
+    "select pi_id, prefix, shape, last_at from rt_conversation where id = ?",
+    id,
+  );
+  return r && { id, piId: r.pi_id, prefix: r.prefix, shape: r.shape, lastAt: r.last_at };
+}
+
+function putConversation(db: SqlExec, row: ConvRow): Promise<void> {
+  return db.run(
+    `insert into rt_conversation (id, pi_id, prefix, shape, last_at) values (?, ?, ?, ?, ?)
+     on conflict (id) do update set pi_id = excluded.pi_id, prefix = excluded.prefix, shape = excluded.shape, last_at = excluded.last_at`,
+    row.id,
+    row.piId,
+    row.prefix,
+    row.shape,
+    row.lastAt,
+  );
+}
+
 /** Durable Object の SQLite に持つ、回・会話・使用量の控え */
 export class RunLedger {
   readonly #db: SqlDb;
@@ -168,24 +201,12 @@ export class RunLedger {
     }
   }
 
-  async conversation(id: string): Promise<ConvRow | undefined> {
-    const r = await this.#db.get<{ pi_id: number; prefix: string; shape: string; last_at: number }>(
-      "select pi_id, prefix, shape, last_at from rt_conversation where id = ?",
-      id,
-    );
-    return r && { id, piId: r.pi_id, prefix: r.prefix, shape: r.shape, lastAt: r.last_at };
+  conversation(id: string): Promise<ConvRow | undefined> {
+    return conversationOf(this.#db, id);
   }
 
   putConversation(row: ConvRow): Promise<void> {
-    return this.#db.run(
-      `insert into rt_conversation (id, pi_id, prefix, shape, last_at) values (?, ?, ?, ?, ?)
-       on conflict (id) do update set pi_id = excluded.pi_id, prefix = excluded.prefix, shape = excluded.shape, last_at = excluded.last_at`,
-      row.id,
-      row.piId,
-      row.prefix,
-      row.shape,
-      row.lastAt,
-    );
+    return putConversation(this.#db, row);
   }
 
   deleteConversation(id: string): Promise<void> {
@@ -286,15 +307,25 @@ export class RunLedger {
     });
   }
 
-  /** 上のモデルでのやり直しの控え。1回目の検査の状態と道具の結果は消す。もう締めてある回なら false */
+  markRetrying(requestId: string): Promise<void> {
+    return this.#db.run("update rt_run set retrying = 1 where request_id = ?", requestId);
+  }
+
+  /** 上のモデルでのやり直しの控え。1回目の分は、やり直しが pi に届くまで脇に置く。もう締めてある回なら false */
   beginRetry(
     requestId: string,
     a: { piConv: number; attempt: number; notes: object; model: string },
   ): Promise<boolean> {
     return this.#db.transaction(async (tx) => {
+      const row = await tx.get<RunRow>("select * from rt_run where request_id = ?", requestId);
+      if (!row) return false;
+      const { pi_conv, submission_id, responses, notes_json, gate_state } = row;
+      const conversation = (await conversationOf(tx, row.conv_key)) ?? null;
+      const first: FirstTry = { pi_conv, submission_id, responses, notes_json, gate_state, conversation };
       const n = await tx.runCounted(
-        `update rt_run set pi_conv = ?, submission_id = null, attempt = ?, responses = 0, notes_json = ?, retry_model = ?, gate_state = null
+        `update rt_run set first_json = ?, pi_conv = ?, submission_id = null, attempt = ?, responses = 0, notes_json = ?, retry_model = ?, gate_state = null
          where request_id = ? and status = 'running'`,
+        JSON.stringify(first),
         a.piConv,
         a.attempt,
         JSON.stringify(a.notes),
@@ -303,10 +334,36 @@ export class RunLedger {
       );
       if (n === 0) return false;
       await tx.run(
-        "delete from rt_call where run_id = (select run_id from rt_run where request_id = ?)",
-        requestId,
+        "update rt_call set run_id = ? where run_id = ?",
+        firstCalls(row.run_id),
+        row.run_id,
       );
       return true;
+    });
+  }
+
+  /** pi に届かなかったやり直しを無かったことにし、1回目が終わったところへ戻す */
+  undoRetry(row: RunRow): Promise<RunRow> {
+    return this.#db.transaction(async (tx) => {
+      const { conversation, ...first } = JSON.parse(row.first_json as string) as FirstTry;
+      await tx.run(
+        `update rt_run set first_json = null, retry_model = null, attempt = 1,
+           pi_conv = ?, submission_id = ?, responses = ?, notes_json = ?, gate_state = ?
+         where request_id = ?`,
+        first.pi_conv,
+        first.submission_id,
+        first.responses,
+        first.notes_json,
+        first.gate_state,
+        row.request_id,
+      );
+      await tx.run(
+        "update rt_call set run_id = ? where run_id = ?",
+        row.run_id,
+        firstCalls(row.run_id),
+      );
+      if (conversation) await putConversation(tx, conversation);
+      return { ...row, ...first, first_json: null, retry_model: null, attempt: 1 };
     });
   }
 
@@ -339,12 +396,26 @@ export class RunLedger {
     return n > 0;
   }
 
-  submitted(requestId: string, submissionId: number): Promise<void> {
-    return this.#db.run(
-      "update rt_run set submission_id = ? where request_id = ?",
-      submissionId,
-      requestId,
+  submitted(run: { requestId: string; runId: string }, submissionId: number): Promise<void> {
+    return this.#db.transaction(async (tx) => {
+      await tx.run(
+        "update rt_run set submission_id = ?, first_json = null where request_id = ?",
+        submissionId,
+        run.requestId,
+      );
+      await tx.run("delete from rt_call where run_id = ?", firstCalls(run.runId));
+    });
+  }
+
+  /** この pi の会話に、ほかの回が何か残しているか */
+  async sharesConversation(row: RunRow): Promise<boolean> {
+    const other = await this.#db.get(
+      "select 1 as hit from rt_run where pi_conv = ? and month = ? and submission_id is not null and request_id <> ? limit 1",
+      row.pi_conv,
+      row.month,
+      row.request_id,
     );
+    return other !== undefined;
   }
 
   progress(requestId: string, a: { responses: number; notes: object }): Promise<void> {
@@ -619,9 +690,10 @@ export class RunLedger {
 /** 番号ではなく回で引く。通知を待つ間に、同じ番号で聞き直した回が走っていることがある */
 async function clearRun(tx: SqlExec, row: RunRow): Promise<void> {
   const n = await tx.runCounted(
-    "update rt_run set notify_due = null, context_json = null, notes_json = null, gate_json = null, gate_state = null where run_id = ? and finished_at = ?",
+    "update rt_run set notify_due = null, context_json = null, notes_json = null, gate_json = null, gate_state = null, first_json = null where run_id = ? and finished_at = ?",
     row.run_id,
     row.finished_at,
   );
-  if (n > 0) await tx.run("delete from rt_call where run_id = ?", row.run_id);
+  if (n === 0) return;
+  await tx.run("delete from rt_call where run_id in (?, ?)", row.run_id, firstCalls(row.run_id));
 }

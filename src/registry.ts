@@ -72,7 +72,7 @@ function scopeOf<S extends Shape>(
 }
 
 /** 返らない道具を待ち続けない。約束は止められないので、signal を見ない道具は裏で動き続ける */
-async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let cut = () => {};
   const aborted = new Promise<never>((_, reject) => {
     cut = () => reject(signal.reason);
@@ -277,7 +277,10 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
     },
     beforeProviderRequest: async ({ model, payload }, api) => {
       const run = runs.get(api.conversationId);
-      if (run) run.asking = true;
+      if (run) {
+        run.asked = true;
+        run.asking = true;
+      }
       await metering.reserve(api.conversationId, run, model, payload);
       return undefined;
     },

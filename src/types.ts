@@ -215,7 +215,7 @@ export type Verdict<S extends Shape> = {
   extra: S["extra"];
 };
 
-/** unstarted は、やり直しを始められなかった（history が投げたなど） */
+/** late と unstarted は、準備の途中でやめた分も含む（時間切れ、止められた、history が投げたなど） */
 export type RetryBlock = "off" | "wrote" | "late" | "cap" | "resumed" | "unstarted";
 
 /** どこまでやって締めるか */

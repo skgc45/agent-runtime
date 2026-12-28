@@ -39,6 +39,7 @@ export function runtimeModels(
   allow: () => Promise<void>,
   summarize: (
     session: string | undefined,
+    signal: AbortSignal | undefined,
     send: () => Promise<AssistantMessage>,
   ) => Promise<AssistantMessage>,
 ) {
@@ -71,6 +72,6 @@ export function runtimeModels(
   // pi が completeSimple を使うのは会話の要約だけで、要約は回のフックを通らない
   const complete = models.completeSimple.bind(models);
   models.completeSimple = (model, context, options) =>
-    summarize(options?.sessionId, () => complete(model, context, options));
+    summarize(options?.sessionId, options?.signal, () => complete(model, context, options));
   return models;
 }
