@@ -355,10 +355,6 @@ export class RunLedger {
     return other !== undefined;
   }
 
-  async hasRuns(month: string): Promise<boolean> {
-    return (await this.#db.get("select 1 as hit from rt_run where month = ? limit 1", month)) !== undefined;
-  }
-
   progress(requestId: string, a: { responses: number; notes: object }): Promise<void> {
     return this.#db.run(
       "update rt_run set responses = ?, notes_json = ? where request_id = ? and status = 'running'",

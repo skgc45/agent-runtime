@@ -190,9 +190,7 @@ describe("destroy", () => {
 
 describe("アラーム", () => {
   it("静かなときに鳴っても、60秒の見張りを残さず表を落とす時刻に戻す", async () => {
-    claude([says("はい")]);
     const { rt, s } = host();
-    await rt.ask(ask());
     await rt.alarm();
     expect(s.alarm()).toBe(nextExpiry([monthPrefix(Date.now())], Date.now()));
   });

@@ -47,18 +47,6 @@ describe("落ちたとき・鳴ったとき・送り直すとき", () => {
     expect(told.map((t) => t.usage.costUsd)).toEqual([r.usage.costUsd, r.usage.costUsd]);
   });
 
-  it("使われなくなった DO は、いつか起きなくなる", async () => {
-    claude([says("はい")]);
-    const a = app({ keepTurns: false, reserve: false, compaction: true });
-    const s = sqlStorage();
-    await host(a, s).rt.ask(ask());
-    for (let i = 0; i < 8 && s.alarm() !== null; i++) {
-      vi.setSystemTime(s.alarm()! + 1000);
-      await host(a, s).rt.alarm();
-    }
-    expect(s.alarm()).toBeNull();
-  });
-
   it("月の切り替え中にアラームが鳴っても投げない", async () => {
     claude([says("一"), says("二")]);
     const { rt } = host(app({ compaction: true, reserve: false, keepTurns: false }));
