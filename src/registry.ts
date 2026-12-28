@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { Schema } from "@earendil-works/pi-schema";
 import { z } from "zod";
+import { markCut } from "./models.ts";
 import type { Metering } from "./metering.ts";
 import { answerOf, type LiveRun, type Stop } from "./run.ts";
 import type { RunLedger } from "./ledger.ts";
@@ -285,6 +286,7 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
       return undefined;
     },
     afterResponse: async (message, api) => {
+      markCut(message);
       const run = runs.get(api.conversationId);
       if (run) run.asking = false;
       await metering.record(api.conversationId, run, message);

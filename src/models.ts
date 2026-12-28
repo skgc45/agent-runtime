@@ -8,6 +8,16 @@ const PROVIDER = "anthropic";
 /** allow が断ったとき、pi-ai が errorMessage に書く文 */
 export const KEY_READ_FAILED = /Credential store read failed/;
 
+const UNREADABLE = /^Could not parse Anthropic SSE event/;
+
+/** pi は、イベントの途中で終わった応答を一時的な失敗と見ない。送り直す文に替え、応答の断片も残さない */
+export function markCut(message: AssistantMessage): AssistantMessage {
+  if (message.stopReason === "error" && UNREADABLE.test(message.errorMessage ?? "")) {
+    message.errorMessage = "Anthropic stream ended before message_stop";
+  }
+  return message;
+}
+
 function keyStore(key: string, allow: () => Promise<void>): CredentialStore {
   const cred = { type: "api_key", key } as const;
   return {
@@ -72,6 +82,8 @@ export function runtimeModels(
   // pi が completeSimple を使うのは会話の要約だけで、要約は回のフックを通らない
   const complete = models.completeSimple.bind(models);
   models.completeSimple = (model, context, options) =>
-    summarize(options?.sessionId, options?.signal, () => complete(model, context, options));
+    summarize(options?.sessionId, options?.signal, async () =>
+      markCut(await complete(model, context, options)),
+    );
   return models;
 }
