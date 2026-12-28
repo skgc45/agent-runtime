@@ -19,7 +19,7 @@ import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
 import { monthOf, monthPrefix, prefixOfMonth } from "./prefix.ts";
-import { buildRegistry, haltIfIdle } from "./registry.ts";
+import { buildRegistry, haltIfIdle, untilAborted } from "./registry.ts";
 import { answerOf, LiveRun, refusedCount, type Stop } from "./run.ts";
 import type {
   App,
@@ -99,6 +99,16 @@ export const NOT_STARTED = "始められませんでした";
 export const GATE_BROKEN = "答えを確かめられませんでした";
 const SETTLE_TIMEOUT_MS = 30_000;
 
+/** 上のモデルに送る前に、やり直しをやめた */
+class RetryCut extends Error {
+  readonly blocked: RetryBlock;
+
+  constructor(blocked: RetryBlock) {
+    super("retry cut");
+    this.blocked = blocked;
+  }
+}
+
 /** pi に渡したあとの失敗。続きは開き直して締める */
 class AfterSubmit extends Error {
   constructor(cause: unknown) {
@@ -157,7 +167,7 @@ export class RuntimeCore<S extends Shape> {
     this.#models = runtimeModels(
       o.app.models,
       () => this.#metering.allow(),
-      async (session, send) => {
+      async (session, signal, send) => {
         const live = [...this.#runs].find(([, r]) => r.session === session);
         if (!live) {
           const message = await send();
@@ -165,9 +175,16 @@ export class RuntimeCore<S extends Shape> {
           return message;
         }
         const [id, run] = live;
+        const over = await this.#metering.stopReason(run);
+        run.stopped ??= over;
+        if (run.stopped !== null && signal) {
+          void this.#stopRun(id, run);
+          return untilAborted(new Promise<never>(() => {}), signal);
+        }
         run.asking = true;
         try {
           const message = await send();
+          run.modelError = message.stopReason === "error" ? (message.errorMessage ?? "error") : null;
           await this.#metering.addSummary(run, message);
           return message;
         } finally {
@@ -279,10 +296,12 @@ export class RuntimeCore<S extends Shape> {
   async #conversation(
     a: AskInput<S>,
     now: number,
+    attempt: number,
   ): Promise<{ conv: Conversation; fresh?: ConvRow }> {
     const { ledger, app } = this.#o;
     const { defaultModel, customCaps } = app.models;
-    const row = a.once ? undefined : await ledger.conversation(a.conversationId);
+    const again = attempt === RETRY_ATTEMPT;
+    const row = a.once || again ? undefined : await ledger.conversation(a.conversationId);
     const shape = await shapeOf(a, defaultModel);
     if (row && row.prefix === this.#prefix && row.shape === shape) {
       const conv = await this.#harness.conversation(row.piId as ConversationId, ctx);
@@ -438,21 +457,21 @@ export class RuntimeCore<S extends Shape> {
       }
       log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.retry) });
       const kept = a.once ? undefined : await this.#o.ledger.conversation(a.conversationId);
-      if (kept) await this.#o.ledger.deleteConversation(a.conversationId);
       const second = await this.#attempt(
         { ...a, ...retry },
         this.#liveRun(a, now, runId, RETRY_ATTEMPT),
       ).catch((cause: unknown) => {
         if (this.#closed || cause instanceof AfterSubmit || this.#sessionFailed(cause)) throw cause;
+        if (cause instanceof RetryCut) return cause.blocked;
         log("agent.retry_failed", { runId, reason: reasonOf(cause) });
         return "unstarted" as const;
       });
-      if (second === "unstarted") {
+      if (typeof second === "string") {
         // 1回目の答えを返すなら、その会話を続けられるようにする
         if (kept && first.verdict.status === "ok") await this.#o.ledger.putConversation(kept);
         return await this.#conclude(first, {
           retried: false,
-          blocked: "unstarted",
+          blocked: second,
           first: null,
           recovered: false,
         });
@@ -517,8 +536,13 @@ export class RuntimeCore<S extends Shape> {
   /** 1回の試行。先に締められていた回（長く動かず止めた回）なら undefined */
   async #attempt(a: AskInput<S>, run: LiveRun<S>): Promise<Attempt<S> | undefined> {
     const { ledger, app } = this.#o;
-    const { conv, fresh } = await this.#conversation(a, run.now);
+    const { conv, fresh } = await this.#conversation(a, run.now, run.attempt);
     const history = fresh ? await within(historyOf(a)) : undefined;
+    const cut = (): "late" | "user" | null =>
+      run.late(this.#now()) ? "late" : this.#halted.has(a.requestId) ? "user" : null;
+    // beginRetry は1回目の道具の控えを消すので、その前に見る
+    const early = run.attempt === RETRY_ATTEMPT ? cut() : null;
+    if (early) throw new RetryCut(early === "late" ? "late" : "unstarted");
     const begun =
       run.attempt === RETRY_ATTEMPT
         ? await ledger.beginRetry(a.requestId, {
@@ -539,9 +563,10 @@ export class RuntimeCore<S extends Shape> {
     run.session = await this.#sessionOf(conv);
     this.#enter(conv, run, a.gate ?? null, null);
     try {
-      const late = run.attempt === 1 && run.late(this.#now());
-      if (late || this.#halted.has(a.requestId)) {
-        run.stopped = { reason: late ? "late" : "user", message: null };
+      const reason = cut();
+      if (reason !== null) {
+        if (run.attempt === RETRY_ATTEMPT) throw new RetryCut(reason === "late" ? "late" : "unstarted");
+        run.stopped = { reason, message: null };
         return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh !== undefined, unsent: true };
       }
       // 前のやり取りを付ける前に対応を書くと、ここまでに落ちたとき、空の会話の続きになる
