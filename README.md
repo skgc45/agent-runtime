@@ -62,13 +62,27 @@ export class MyRuntime extends DurableObject<Env> {
 - `fetch`: モデルへの要求をすべてこれで送る。サービスバインディングを通すなら `fetch: (input, init) => env.PROXY.fetch(input, init)` と書く（`env.PROXY.fetch` をそのまま渡すと `this` が外れる）。宛先は `https://api.anthropic.com` のまま届く。省くとグローバルの `fetch`
 - `messageThreads: false`: 続きの差分だけを送る方式（`thread`）を使わず、毎回全文を送る。`thread` を断る中継先で、断られて送り直す往復を省く。省くと使う
 
+どの道具にも共通の処理は、道具ごとに書かず `beforeTool` と `afterTool` に置く（[ADR 0002](docs/adr/0002-tool-hooks.md)）。
+
+```ts
+beforeTool: async ({ replay }, { notes }) =>
+  replay && notes.left <= 0 ? "この回はもう読めません" : undefined,
+afterTool: async ({ name }, outcome, { notes }) => {
+  record(name, outcome.kind, outcome.ms);
+  if (outcome.kind === "failed") return "道具が失敗しました"; // モデルに元の理由を見せない
+  return outcome.kind === "ok" ? fit(outcome.output, notes) : undefined;
+},
+```
+
 クラスは SQLite の Durable Object（`new_sqlite_classes`）にする。各欄の意味は `src/types.ts` の型に書いてある。守ること:
 
 - `context`・`notes`・関門の `state()` は DO に保存されるので、JSON にできる値だけにする。関数や接続は持たせない
 - 書く道具は `replay: false` にし、書いたら `scope.markWrote()` を呼ぶ。呼んだ回は、上のモデルでやり直さない
+- 通してよいかの判定は `beforeTool` に置く。投げれば道具は走らない。`afterTool` は投げても結果がそのまま渡る
 - 外を呼ぶ道具は `scope.signal` を `fetch` などに渡す。`timeoutMs`（省くと5分）を過ぎると失敗としてモデルに返るが、`signal` を見ない処理は裏で動き続ける。`replay: false` の道具が時間切れになった回は、書いたものとして扱う
 - 検査・`history`・`spend` の口も、5分返らなければ失敗として扱う。`onSweep` は20秒で待つのをやめ、裏で続ける
 - `onSettled` は同じ回で2度来ることがある。`runId` で何度来ても同じ結果になるように書く
+- `afterTool` は、途中で落ちると同じ呼び出しで2度来ることがある。記録は `runId` と `callId` で重ならないように書く
 - `progress` と `stop` は `requestId` だけで回を引き、誰の回かを見ない。番号に使う人のIDを入れるなどして、アプリが分ける
 - `alarm` を渡し忘れると、落ちた回の再開も通知の送り直しも動かない
 

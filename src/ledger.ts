@@ -70,7 +70,7 @@ const ADDED: Record<string, Record<string, string>> = {
     halted: "integer not null default 0",
     gate_error: "text",
   },
-  rt_call: { failed: "integer not null default 0" },
+  rt_call: { failed: "integer not null default 0", unhooked: "integer not null default 0" },
   usage_event: { source: "text not null default 'model'" },
 };
 
@@ -78,6 +78,9 @@ const ADDED: Record<string, Record<string, string>> = {
 export const MAX_STORED_BYTES = 1_500_000;
 /** 大きすぎて控えに残せなかった道具の結果 */
 export const TOO_LONG = "（長すぎるため残していません）";
+
+/** afterTool を通す前に回が終わった道具の結果 */
+export const UNHOOKED = "（仕上げる前に止まったため残していません）";
 
 export const byteLength = (text: string): number => new TextEncoder().encode(text).length;
 
@@ -354,7 +357,14 @@ export class RunLedger {
   }
 
   /** 終わった道具の控え。走り直した道具は callId で置き換える */
-  recordCall(run: { requestId: string; runId: string }, callId: string, call: TraceCall, notes: object) {
+  /** unhooked は、afterTool をまだ通していない結果 */
+  recordCall(
+    run: { requestId: string; runId: string },
+    callId: string,
+    call: TraceCall,
+    notes: object,
+    unhooked = false,
+  ) {
     return this.#db.transaction(async (tx) => {
       const n = await tx.runCounted(
         "update rt_run set notes_json = ? where request_id = ? and status = 'running'",
@@ -363,15 +373,16 @@ export class RunLedger {
       );
       if (n === 0) return;
       await tx.run(
-        `insert into rt_call (run_id, call_id, seq, name, input_json, result)
-         values (?, ?, (select coalesce(max(seq), 0) + 1 from rt_call where run_id = ?), ?, ?, ?)
-         on conflict (run_id, call_id) do update set result = excluded.result, failed = 0`,
+        `insert into rt_call (run_id, call_id, seq, name, input_json, result, unhooked)
+         values (?, ?, (select coalesce(max(seq), 0) + 1 from rt_call where run_id = ?), ?, ?, ?, ?)
+         on conflict (run_id, call_id) do update set result = excluded.result, failed = 0, unhooked = excluded.unhooked`,
         run.runId,
         callId,
         run.runId,
         call.name,
         JSON.stringify(call.input ?? null),
         byteLength(call.result) > MAX_STORED_BYTES ? TOO_LONG : call.result,
+        unhooked ? 1 : 0,
       );
     });
   }
@@ -390,20 +401,22 @@ export class RunLedger {
     );
   }
 
-  async callsOf(runId: string): Promise<(TraceCall & { callId: string; failed: boolean })[]> {
+  async callsOf(runId: string): Promise<(TraceCall & { callId: string; failed: boolean; unhooked: boolean })[]> {
     const rows = await this.#db.all<{
       call_id: string;
       name: string;
       input_json: string;
       result: string;
       failed: number;
-    }>("select call_id, name, input_json, result, failed from rt_call where run_id = ? order by seq", runId);
+      unhooked: number;
+    }>("select call_id, name, input_json, result, failed, unhooked from rt_call where run_id = ? order by seq", runId);
     return rows.map((r) => ({
       callId: r.call_id,
       name: r.name,
       input: JSON.parse(r.input_json) as unknown,
       result: r.result,
       failed: r.failed === 1,
+      unhooked: r.unhooked === 1,
     }));
   }
 
