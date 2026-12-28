@@ -460,6 +460,7 @@ export class RuntimeCore<S extends Shape> {
       }
       log("agent.retry", { runId, kind: a.kind, reason: reasonOf(first.verdict.retry) });
       const kept = a.once ? undefined : await this.#o.ledger.conversation(a.conversationId);
+      await this.#o.ledger.markRetrying(a.requestId);
       const second = await this.#attempt(
         { ...a, ...retry },
         this.#liveRun(a, now, runId, RETRY_ATTEMPT),
@@ -469,17 +470,18 @@ export class RuntimeCore<S extends Shape> {
         log("agent.retry_failed", { runId, reason: reasonOf(cause) });
         return "unstarted" as const;
       });
-      if (typeof second === "string") {
+      const cut = typeof second === "string" ? second : second && unasked(second.run);
+      if (cut) {
         // 1回目の答えを返すなら、その会話を続けられるようにする
         if (kept && first.verdict.status === "ok") await this.#o.ledger.putConversation(kept);
         return await this.#conclude(first, {
           retried: false,
-          blocked: second,
+          blocked: cut,
           first: null,
           recovered: false,
         });
       }
-      if (!second) return await this.#closedResult(a.requestId, runId);
+      if (!second || typeof second === "string") return await this.#closedResult(a.requestId, runId);
       return await this.#conclude(
         second,
         { retried: true, blocked: null, first: first.verdict, recovered: false },
@@ -583,7 +585,7 @@ export class RuntimeCore<S extends Shape> {
           throw cause;
         });
       try {
-        await ledger.submitted(a.requestId, submission.id);
+        await ledger.submitted(run, submission.id);
         return { run, verdict: await this.#await(conv, submission, run), renewed: fresh !== undefined };
       } catch (cause) {
         throw new AfterSubmit(cause);
@@ -863,10 +865,14 @@ export class RuntimeCore<S extends Shape> {
   async #recover(): Promise<void> {
     const { ledger, app } = this.#o;
     const now = this.#now();
-    for (const row of await ledger.running()) {
+    for (let row of await ledger.running()) {
       let found: Found;
       try {
         found = await this.#find(row);
+        if (!found && row.first_json !== null) {
+          row = await ledger.undoRetry(row);
+          found = await this.#find(row);
+        }
       } catch (cause) {
         // 1つの回のために、ほかの会話まで開けなくしない。保存ごと壊れていれば、次の書き込みが投げて開き直しになる
         if (cause instanceof SessionFailed) throw cause;
@@ -896,7 +902,9 @@ export class RuntimeCore<S extends Shape> {
         continue;
       }
       run.session = await this.#sessionOf(found.conv);
-      if (row.halted === 1) run.stopped = { reason: "user", message: null };
+      // やり直しの準備中に止めた回は、1回目の答えがもう出ている
+      const answered = row.retrying === 1 && row.attempt !== RETRY_ATTEMPT && found.settled;
+      if (row.halted === 1 && !answered) run.stopped = { reason: "user", message: null };
       if (!found.settled) {
         if (run.stopped === null && run.responses >= run.limits.maxTurns) {
           run.stopped = { reason: "turns", message: null };
@@ -1023,6 +1031,10 @@ export class RuntimeCore<S extends Shape> {
     }
   }
 }
+
+/** 上のモデルに1本も出さないまま止まったやり直しなら、その理由 */
+const unasked = <S extends Shape>({ stopped, asked }: LiveRun<S>): RetryBlock | null =>
+  stopped === null || asked ? null : stopped.reason === "late" ? "late" : "unstarted";
 
 const stopped = (s: Stop): End => ({ kind: "stopped", ...s });
 

@@ -151,7 +151,10 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
     },
     beforeProviderRequest: async ({ model, payload }, api) => {
       const run = runs.get(api.conversationId);
-      if (run) run.asking = true;
+      if (run) {
+        run.asked = true;
+        run.asking = true;
+      }
       await metering.reserve(api.conversationId, run, model, payload);
       return undefined;
     },

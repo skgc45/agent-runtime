@@ -32,6 +32,8 @@ export class LiveRun<S extends Shape> implements Run<S> {
   gateError: string | null = null;
   /** pi がこの会話の要求に付ける番号。要約の要求から回を引くのに使う */
   session: string | null = null;
+  /** モデルに要求を出したことがある */
+  asked = false;
   /** モデルの応答を待っている */
   asking = false;
   /** 動いている道具の名前。callId で引く */

@@ -99,6 +99,99 @@ describe("やり直しの準備中", () => {
   });
 });
 
+describe("やり直しを送る直前", () => {
+  const look = tool(async () => "見た");
+  const base = { toolNames: ["look"], text: "REMEMBER-ME" };
+  const first = { status: "ok", answer: "弱い答え", calls: [{ name: "look", result: "見た" }] };
+
+  it("準備中に止めて、締める前に落ちても、1回目の答えと会話が残る", async () => {
+    const s = sqlStorage();
+    const a = app({ gate: weak, tools: { look } });
+    claude([calls("look"), says("弱い答え")]);
+    let reads = 0;
+    const reading = vi.fn();
+    const history = async () => {
+      if (reads++ === 0) return "前";
+      reading();
+      return never;
+    };
+    const dying = host(a, s);
+    void dying.rt.ask(ask({ ...base, retry: { model: UPPER }, history })).catch(() => {});
+    await vi.waitFor(() => expect(reading).toHaveBeenCalled());
+    await dying.rt.stop("r1");
+    claude([says("次")]);
+    const { rt } = host(a, s);
+    expect(await rt.ask(ask(base))).toMatchObject(first);
+    expect((await rt.ask(ask({ ...base, requestId: "r2" }))).renewed).toBe(false);
+  });
+
+  /** やり直しの控えを書いたところから先、保存が返らない */
+  const dieAfterBeginRetry = (s: ReturnType<typeof sqlStorage>) => {
+    let dead = false;
+    const storage = {
+      ...s.storage,
+      async transaction<T>(fn: () => Promise<T>): Promise<T> {
+        if (dead) return never;
+        const out = await s.storage.transaction(fn);
+        dead = s.rows("select 1 from rt_run where attempt = 2").length > 0;
+        return out;
+      },
+    };
+    return { s: { ...s, storage }, dead: () => dead };
+  };
+
+  it("控えを書いたあと送る前に落ちても、1回目の答えと道具の記録で締める", async () => {
+    const s = sqlStorage();
+    const a = app({ gate: weak, tools: { look } });
+    claude([calls("look"), says("弱い答え")]);
+    const dying = dieAfterBeginRetry(s);
+    void host(a, dying.s).rt.ask(ask({ ...base, retry: { model: UPPER } })).catch(() => {});
+    await vi.waitFor(() => expect(dying.dead()).toBe(true));
+    await new Promise((r) => setTimeout(r, 30));
+    const fake = claude([says("次")]);
+    const { rt } = host(a, s);
+    const r = await rt.ask(ask(base));
+    expect(r).toMatchObject(first);
+    expect(r.retriedWith).toBeUndefined();
+    expect(fake.bodies).toHaveLength(0);
+    expect((await rt.ask(ask({ ...base, requestId: "r2" }))).renewed).toBe(false);
+    expect(JSON.stringify(fake.bodies[0])).toContain("REMEMBER-ME");
+  });
+
+  it("渡したあと要求を出す前に時間を過ぎても、1回目の答えと会話が残る", async () => {
+    const s = sqlStorage();
+    const fake = claude([calls("look"), says("弱い答え"), says("次")]);
+    const exec = s.storage.sql.exec;
+    let passed = false;
+    s.storage.sql.exec = (q, ...p) => {
+      const out = exec(q, ...p);
+      if (!passed && q.includes("into rt_conversation") && s.rows("select 1 from rt_run where attempt = 2").length > 0) {
+        passed = true;
+        pass(20_000);
+      }
+      return out;
+    };
+    const limits = () => ({ maxTurns: 8, capUsd: null, deadlineMs: 10_000 });
+    const { rt } = host(app({ gate: weak, tools: { look }, limits }), s);
+    const r = await rt.ask(ask({ ...base, retry: { model: UPPER } }));
+    expect(passed).toBe(true);
+    expect(r).toMatchObject(first);
+    expect(r.retriedWith).toBeUndefined();
+    expect((await rt.ask(ask({ ...base, requestId: "r2" }))).renewed).toBe(false);
+    expect(fake.bodies).toHaveLength(3);
+  });
+
+  it("やり直しが届いたら、1回目の道具の記録は残さない", async () => {
+    const s = sqlStorage();
+    const cut = { ...says("途中"), stop: "max_tokens" as const };
+    claude([calls("look"), cut, says("上の答え")]);
+    const { rt } = host(app({ tools: { look } }), s);
+    const r = await rt.ask(ask({ ...base, retry: { model: UPPER } }));
+    expect(r).toMatchObject({ answer: "上の答え", retriedWith: UPPER, calls: [] });
+    expect(s.rows("select * from rt_call")).toEqual([]);
+  });
+});
+
 describe("会話の要約の上限", () => {
   const long = "あ".repeat(120_000);
   /** 3つめの回で要約が要る会話 */
