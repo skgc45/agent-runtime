@@ -184,7 +184,8 @@ export class RuntimeCore<S extends Shape> {
         run.asking = true;
         try {
           const message = await send();
-          run.modelError = message.stopReason === "error" ? (message.errorMessage ?? "error") : null;
+          // 鍵の前で断られた。ほかの失敗は、要約が要ることになった元の失敗を残す
+          if (KEY_READ_FAILED.test(message.errorMessage ?? "")) run.modelError = message.errorMessage ?? null;
           await this.#metering.addSummary(run, message);
           return message;
         } finally {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { App } from "../src/index.ts";
+import type { App, End } from "../src/index.ts";
 import {
   app,
   ask,
@@ -159,5 +159,46 @@ describe("会話の要約の上限", () => {
     watching = true;
     expect((await rt.ask(ask({ requestId: "r3" }))).error).toBe("stopped: spend 今月の上限");
     expect(summary).not.toHaveBeenCalled();
+  });
+});
+
+it("要約が途中で切れても、要約が要ることになった元の失敗を検査に渡す", async () => {
+  const long = "あ".repeat(120_000);
+  const fake = claudeFetch([
+    says("一つめ"),
+    says("二つめ"),
+    { ...says("要約"), stop: "max_tokens" as const },
+  ]);
+  let sent = 0;
+  const ends: End[] = [];
+  const gate: App<TestShape>["gate"] = (spec, run, state) => {
+    const g = new TestGate(spec, run, state);
+    const verdict = g.verdict.bind(g);
+    g.verdict = (end) => {
+      ends.push(end);
+      return verdict(end);
+    };
+    return g;
+  };
+  const base = app({ compaction: true, gate });
+  const { rt } = host({
+    ...base,
+    models: {
+      ...base.models,
+      fetch: async (...a) =>
+        ++sent === 3
+          ? new Response(
+              '{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 300000 tokens > 200000 maximum"}}',
+              { status: 400 },
+            )
+          : fake.fetch(...a),
+    },
+  });
+  await rt.ask(ask({ text: long }));
+  await rt.ask(ask({ requestId: "r2", text: long }));
+  await rt.ask(ask({ requestId: "r3" }));
+  expect(ends.at(-1)).toMatchObject({
+    kind: "failed",
+    modelError: expect.stringContaining("prompt is too long"),
   });
 });
