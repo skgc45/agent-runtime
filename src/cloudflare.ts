@@ -3,7 +3,7 @@ import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/
 import { RuntimeCore } from "./core.ts";
 import { RunLedger, type SqlDb } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
-import { alarmAt, dropExpired, livePrefixes } from "./prefix.ts";
+import { alarmAt, dropExpired, livePrefixes, monthOf } from "./prefix.ts";
 import type { App, AskInput, AskResult, Progress, Shape, Started } from "./types.ts";
 import { within } from "./within.ts";
 
@@ -104,10 +104,14 @@ export class RuntimeHost<S extends Shape> {
     // 開く途中の onWake は飛ばす（開き終えたところで置く）。消したあとは置かない
     if (!this.#core || this.#destroyed) return;
     const wake = this.#core.wake();
+    const { prefix } = this.#core;
+    // 開くだけで今月の空の表ができる。それを消すためには起きない
+    const unused = !(await this.ledger.hasRuns(monthOf(prefix)));
+    const prefixes = (await livePrefixes(this.db)).filter((p) => !(unused && p === prefix));
     const at = alarmAt({
       wake: active ? { ...wake, active } : wake,
       now: Date.now(),
-      prefixes: await livePrefixes(this.db),
+      prefixes,
       due: await this.ledger.nextDue(this.#keepTurns),
     });
     if (at === null) await this.#ctx.storage.deleteAlarm();

@@ -344,6 +344,21 @@ export class RunLedger {
     );
   }
 
+  /** この pi の会話に、ほかの回が何か残しているか */
+  async sharesConversation(row: RunRow): Promise<boolean> {
+    const other = await this.#db.get(
+      "select 1 as hit from rt_run where pi_conv = ? and month = ? and submission_id is not null and request_id <> ? limit 1",
+      row.pi_conv,
+      row.month,
+      row.request_id,
+    );
+    return other !== undefined;
+  }
+
+  async hasRuns(month: string): Promise<boolean> {
+    return (await this.#db.get("select 1 as hit from rt_run where month = ? limit 1", month)) !== undefined;
+  }
+
   progress(requestId: string, a: { responses: number; notes: object }): Promise<void> {
     return this.#db.run(
       "update rt_run set responses = ?, notes_json = ? where request_id = ? and status = 'running'",

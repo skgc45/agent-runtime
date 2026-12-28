@@ -257,6 +257,8 @@ export class RuntimeCore<S extends Shape> {
   }
 
   resume(): void {
+    // 閉じた Harness は動かせない。開き直したあとは、その回が自分で走らせる
+    if (this.#rotating) return;
     for (const conv of this.#abandoned.splice(0)) this.#abort(conv);
     this.#harness.resume();
     for (const r of this.#recovered.splice(0)) this.#resumeRun(r);
@@ -833,7 +835,7 @@ export class RuntimeCore<S extends Shape> {
         context: JSON.parse(row.context_json ?? "{}") as S["context"],
         status: result.status,
         error: result.error,
-        usage: totalsOf(await ledger.usageOf(row.run_id)),
+        usage: result.usage,
         startedAt: row.started_at,
         ...(result.retriedWith === undefined ? {} : { retriedWith: result.retriedWith }),
       });
@@ -875,7 +877,7 @@ export class RuntimeCore<S extends Shape> {
       if (found === "unsent") {
         // 止めた回は、聞き直されても走らせない
         if (row.halted === 0) await ledger.markUnsent(row.request_id);
-        await this.#interrupt(row);
+        await this.#interrupt(row, await this.#continues(row));
         continue;
       }
       if (!found || row.started_at < now - STALE_MS) {
@@ -985,9 +987,16 @@ export class RuntimeCore<S extends Shape> {
     result.catch((cause) => log("agent.recover_failed", { runId: row.run_id, reason: reasonOf(cause) }));
   }
 
-  async #interrupt(row: RunRow): Promise<void> {
+  /** pi に届かなかった回のあとも、会話を続けてよいか。この回が作ったばかりの空の会話なら続けない */
+  async #continues(row: RunRow): Promise<boolean> {
+    const { ledger } = this.#o;
+    const kept = await ledger.conversation(row.conv_key);
+    return kept?.piId !== row.pi_conv || (await ledger.sharesConversation(row));
+  }
+
+  async #interrupt(row: RunRow, keep = false): Promise<void> {
     // pi に届いていない回は会話に何も残していない。同じ会話の前の回が、まだ使っていることがある
-    if (row.pi_conv !== null && row.once === 0) await this.#o.ledger.deleteConversation(row.conv_key);
+    if (row.pi_conv !== null && row.once === 0 && !keep) await this.#o.ledger.deleteConversation(row.conv_key);
     const all = await this.#o.ledger.callsOf(row.run_id);
     const calls = all.flatMap(({ name, input, result, failed }) =>
       failed ? [] : [{ name, input, result }],
@@ -1004,6 +1013,7 @@ export class RuntimeCore<S extends Shape> {
 
   /** 30分たっても終わらない回を止める */
   async expire(): Promise<void> {
+    await this.#rotating?.catch(() => {});
     const limit = this.#now() - STALE_MS;
     for (const row of await this.#o.ledger.running()) {
       if (row.started_at >= limit) continue;
