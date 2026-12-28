@@ -82,7 +82,7 @@ afterTool: async ({ name }, outcome, { notes }) => {
 - 外を呼ぶ道具は `scope.signal` を `fetch` などに渡す。`timeoutMs`（省くと5分）を過ぎると失敗としてモデルに返るが、`signal` を見ない処理は裏で動き続ける。`replay: false` の道具が時間切れになった回は、書いたものとして扱う
 - 検査・`history`・`spend` の口も、5分返らなければ失敗として扱う。`onSweep` は20秒で待つのをやめ、裏で続ける
 - `onSettled` は同じ回で2度来ることがある。`runId` で何度来ても同じ結果になるように書く
-- `afterTool` は、途中で落ちると同じ呼び出しで2度来ることがある。記録は `runId` と `callId` で重ならないように書く
+- `beforeTool` と `afterTool` は、途中で落ちると同じ呼び出しで2度来ることがある。記録は `runId` と `callId` で重ならないように書く
 - `progress` と `stop` は `requestId` だけで回を引き、誰の回かを見ない。番号に使う人のIDを入れるなどして、アプリが分ける
 - `alarm` を渡し忘れると、落ちた回の再開も通知の送り直しも動かない
 

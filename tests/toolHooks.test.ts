@@ -67,6 +67,70 @@ describe("道具の前のフック", () => {
   });
 });
 
+describe("書く道具の前のフックの途中で落ちる", () => {
+  const crashed = async (over: object) => {
+    const s = sqlStorage();
+    const write = vi.fn(async () => "書いた");
+    const tools = { look: tool(write, { replay: false }) };
+    claude([calls("look", { q: "畝" })]);
+    const hung = vi.fn(() => never);
+    void host(app({ tools, beforeTool: async () => undefined, ...over, ...hang(over, hung) }), s)
+      .rt.ask(looking())
+      .catch(() => {});
+    await vi.waitFor(() => expect(hung).toHaveBeenCalled());
+    return { s, write, tools };
+  };
+  const hang = (over: object, hung: () => Promise<never>) =>
+    "beforeTool" in over ? { afterTool: hung } : { beforeTool: hung };
+
+  it("開き直したら、フックから通し直して1度だけ書く", async () => {
+    const { s, write, tools } = await crashed({});
+    const fake = claude([says("書きました")]);
+    const beforeTool = vi.fn(async () => undefined);
+    const r = await host(app({ tools, beforeTool }), s).rt.ask(looking());
+    expect(r).toMatchObject({ status: "ok", calls: [{ input: { q: "畝" }, result: "書いた" }] });
+    expect(beforeTool).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(fake.bodies[0])).not.toContain("partially run");
+  });
+
+  it("開き直したあとに断れば、書かずに断りを伝える", async () => {
+    const { s, write, tools } = await crashed({});
+    const fake = claude([says("やめました")]);
+    const r = await host(app({ tools, beforeTool: async () => "枠が尽きた" }), s).rt.ask(looking());
+    expect(r.status).toBe("ok");
+    expect(write).not.toHaveBeenCalled();
+    expect(JSON.stringify(fake.bodies[0])).toContain("枠が尽きた");
+    expect(JSON.stringify(fake.bodies[0])).not.toContain("partially run");
+  });
+
+  it("断ったあとに落ちたら、判定は変えず、後のフックだけを通す", async () => {
+    const { s, write, tools } = await crashed({ beforeTool: async () => "枠が尽きた" });
+    const fake = claude([says("やめました")]);
+    const beforeTool = vi.fn(async () => undefined);
+    const afterTool = vi.fn(async () => undefined);
+    await host(app({ tools, beforeTool, afterTool }), s).rt.ask(looking());
+    expect(beforeTool).not.toHaveBeenCalled();
+    expect(afterTool).toHaveBeenCalledTimes(1);
+    expect(afterTool.mock.calls[0]).toMatchObject([{ name: "look" }, { kind: "refused" }, {}]);
+    expect(write).not.toHaveBeenCalled();
+    expect(JSON.stringify(fake.bodies[0])).toContain("枠が尽きた");
+  });
+
+  it("失敗の後のフックで落ちても、走ったかもしれないとは伝えない", async () => {
+    const beforeTool = async () => {
+      throw new Error("判定できない");
+    };
+    const { s, write, tools } = await crashed({ beforeTool });
+    const fake = claude([says("だめでした")]);
+    const r = await host(app({ tools, beforeTool }), s).rt.ask(looking());
+    expect(r.failures).toMatchObject([{ name: "look", reason: "Error: 判定できない" }]);
+    expect(write).not.toHaveBeenCalled();
+    expect(JSON.stringify(fake.bodies[0])).toContain("判定できない");
+    expect(JSON.stringify(fake.bodies[0])).not.toContain("partially run");
+  });
+});
+
 describe("道具の後のフック", () => {
   it("返した値がモデルと calls に渡り、notes の書き換えも残る", async () => {
     const fake = claude([calls("look", {}, "t1"), calls("look", {}, "t2"), says("はい")]);

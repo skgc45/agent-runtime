@@ -8,6 +8,7 @@ import type {
   Shape,
   StopReason,
   ToolFailure,
+  ToolUse,
   TraceCall,
 } from "./types.ts";
 
@@ -40,6 +41,10 @@ export class LiveRun<S extends Shape> implements Run<S> {
   readonly doing = new Map<string, string>();
   /** 控えたが、afterTool をまだ通していない道具 */
   readonly unhooked = new Set<string>();
+  /** beforeTool を通し、これから走らせる道具 */
+  readonly cleared = new Set<string>();
+  /** beforeTool が投げ、走らせなかった道具 */
+  readonly blocked = new Map<string, { use: ToolUse; cause: unknown }>();
   readonly #calls = new Map<string, TraceCall>();
   readonly #failures = new Map<string, ToolFailure>();
 
