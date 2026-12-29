@@ -197,7 +197,7 @@ const approvalOf = (r: ApprovalRow): Approval => ({
   runId: r.run_id,
   callId: r.call_id,
   name: r.name,
-  input: inputOf(r.input_json),
+  input: inputOf(r.input_json) as object,
   reason: r.reason,
   askedAt: r.asked_at,
   expiresAt: r.expires_at,
@@ -566,11 +566,11 @@ export class RunLedger {
     );
   }
 
-  /** 会話を消す印を付ける。落ちても、開き直してから消し終える。まだ走っている回の番号を返す */
+  /** 会話を消す印を付け、走っている回は止める印も付ける。落ちても、開き直してから消し終える。まだ走っている回の番号を返す */
   forget(convKey: string): Promise<string[]> {
     return this.#db.transaction(async (tx) => {
       await tx.run(
-        `update rt_run set forget = 1 where conv_key = ?
+        `update rt_run set forget = 1, halted = case when status = 'running' then 1 else halted end where conv_key = ?
            or parent_run in (select run_id from rt_run where conv_key = ?)`,
         convKey,
         convKey,
@@ -743,6 +743,12 @@ export class RunLedger {
         JSON.stringify(a.result),
         notifyDue,
         requestId,
+      );
+      // 決めないまま締まった待ちを閉じないと、期限まで待ち続けたことになる
+      await tx.run(
+        "update rt_approval set decided_at = ? where run_id = ? and decided_at is null",
+        a.now,
+        row.run_id,
       );
       if (a.answer && row.once === 0 && row.forget === 0) {
         await addTurn(tx, {

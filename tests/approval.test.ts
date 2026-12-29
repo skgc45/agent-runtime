@@ -42,7 +42,8 @@ describe("承認を待つ", () => {
       reason: "書いてよいか",
     });
     expect(approval && approval.expiresAt - approval.askedAt).toBe(24 * HOUR);
-    expect(await rt.progress("r1")).toEqual({ state: "running", calls: [], doing: [], approvals: [approval] });
+    const { input: _, ...shown } = approval!;
+    expect(await rt.progress("r1")).toEqual({ state: "running", calls: [], doing: [], approvals: [shown] });
     expect(write).not.toHaveBeenCalled();
     // 待っているだけの間は、60秒ごとに起こさない
     await vi.waitFor(() => expect(s.alarm()).toBe(approval?.expiresAt));
@@ -137,6 +138,21 @@ describe("承認を待つ", () => {
     expect(await rt.approvals()).toEqual([]);
     expect(await rt.decide("r1", "t1", { approve: true })).toBe(false);
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("決めないまま止めた承認待ちは、次の回の時間の上限を延ばさない", async () => {
+    const { a } = asking({ limits: () => ({ maxTurns: 8, capUsd: null, deadlineMs: 60_000 }) });
+    a.tools["look"] = tool(async () => {
+      vi.setSystemTime(Date.now() + HOUR);
+      return "見た";
+    });
+    claude([calls("write"), calls("look"), says("遅い")]);
+    const { rt } = host(a);
+    const asked = rt.ask(input);
+    await waiting(rt);
+    await rt.stop("r1");
+    await asked;
+    expect(await rt.ask(ask({ requestId: "r2", toolNames: ["look"] }))).toMatchObject({ stopReason: "late" });
   });
 
   it("同時に頼まれた道具は、1つずつ決められる", async () => {

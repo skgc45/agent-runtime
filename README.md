@@ -126,6 +126,7 @@ run: async (input, scope) => {
 - `result`・`progress`・`watch`・`stop`・`approvals`・`decide` は `requestId` だけで回を引き、`forget`・`turns` は `conversationId` だけで会話を引く。`runs` と `usage` は、その Durable Object の全部が対象になる。どれも誰のものかは見ない。番号に使う人のIDを入れるなどして、アプリが分ける
 - 承認を待つ道具があると `ask` は決まるまで返らない。`start` で始めて `result` で受け取る。同じ会話の次の問いは、決まるまで列で待つ
 - 止めた理由は `stopReason`（結果と通知の両方）で見分ける。`error` の文で比べない
+- 別の Worker から stub で呼ぶとき、`ask`・`result`・`runs` の結果は `unknown` の欄（道具の入力など）を含むので、型が `never` になる。DO のクラスの中で、アプリの型に直してから返す
 - `alarm` を渡し忘れると、落ちた回の再開も通知の送り直しも動かない
 
 入口は3つ。

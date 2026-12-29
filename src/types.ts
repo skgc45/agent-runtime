@@ -189,8 +189,8 @@ export type Progress = {
   calls: string[];
   /** 動いている道具 */
   doing: string[];
-  /** 承認を待っている道具。無ければ欄ごと無い */
-  approvals?: Approval[];
+  /** 承認を待っている道具。無ければ欄ごと無い。入力は RuntimeHost.approvals で引く */
+  approvals?: Omit<Approval, "input">[];
 };
 
 /** watch が流す1行。text は続きの分だけ */
@@ -290,7 +290,8 @@ export type Approval = {
   runId: string;
   callId: string;
   name: string;
-  input: unknown;
+  /** unknown にすると、RPC で呼んだ側の戻り値が never になる */
+  input: object;
   reason: string;
   askedAt: number;
   /** これを過ぎたら、断ったことにする */
