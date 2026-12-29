@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { App, AskResult } from "../src/index.ts";
+import { dying } from "./crashGaps.ts";
 import {
   app,
   ask,
@@ -9,7 +10,6 @@ import {
   never,
   says,
   sqlStorage,
-  type Store,
   TestGate,
   type TestShape,
   tool,
@@ -38,34 +38,6 @@ const weak: App<TestShape>["gate"] = (spec, run, state) => {
   };
   return g;
 };
-
-/** 保存の操作を limit 回だけ通し、その先は何も届かない */
-function dying(s: Store, limit: number) {
-  const state = { dead: false };
-  let ops = 0;
-  const { sql, transaction, setAlarm } = s.storage;
-  const storage = {
-    ...s.storage,
-    sql: {
-      exec(q: string, ...p: (string | number | null)[]) {
-        if (state.dead || ++ops > limit) {
-          state.dead = true;
-          throw new Error("落ちた");
-        }
-        return sql.exec(q, ...p);
-      },
-    },
-    async transaction<T>(fn: () => Promise<T>): Promise<T> {
-      if (state.dead) return never;
-      return transaction(fn).catch((cause: unknown) => {
-        if (state.dead) return never;
-        throw cause;
-      });
-    },
-    setAlarm: async (at: number) => (state.dead ? never : setAlarm(at)),
-  };
-  return { store: { ...s, storage }, state };
-}
 
 type Scene = {
   before: PiReply[];
@@ -114,7 +86,7 @@ it.each(Object.entries(scenes))(
       }
 
       const input = ask({ ...q, ...scene.over });
-      const { store, state } = dying(s, at);
+      const { store, state } = dying(s, () => at);
       const first = claudeFetch(scene.replies);
       let done = false;
       const end = () => (done = true);

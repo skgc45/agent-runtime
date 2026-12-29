@@ -4,7 +4,7 @@ import { RuntimeCore } from "./core.ts";
 import { RunLedger, type SqlDb } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { alarmAt, dropExpired, livePrefixes } from "./prefix.ts";
-import type { App, AskInput, AskResult, Progress, Shape, Started } from "./types.ts";
+import type { App, Approval, AskInput, AskResult, Looked, Progress, Shape, Started } from "./types.ts";
 import { within } from "./within.ts";
 
 const FALLBACK_MS = 60_000;
@@ -122,12 +122,37 @@ export class RuntimeHost<S extends Shape> {
     return (await this.core()).start(input);
   }
 
+  /** 番号だけで結果を引く。回は始めない */
+  async result(requestId: string): Promise<Looked<S>> {
+    return (await this.core()).result(requestId);
+  }
+
   async progress(requestId: string): Promise<Progress | null> {
     return (await this.core()).progress(requestId);
   }
 
+  /** 回の途中を、1行に1つの JSON（WatchEvent）で流す。DO の RPC でそのまま返せる */
+  async watch(requestId: string): Promise<ReadableStream<Uint8Array> | null> {
+    return (await this.core()).watch(requestId);
+  }
+
   async stop(requestId: string): Promise<boolean> {
     return (await this.core()).stop(requestId);
+  }
+
+  /** 承認を待っている道具。requestId を渡すと、その回の分だけ */
+  async approvals(requestId?: string): Promise<Approval[]> {
+    return (await this.core()).approvals(requestId);
+  }
+
+  /** 承認する・断る。reason は断ったときにモデルへ渡る。もう決まっている・期限を過ぎた・締まった回なら false */
+  async decide(requestId: string, callId: string, decision: { approve: boolean; reason?: string }): Promise<boolean> {
+    return (await this.core()).decide(requestId, callId, decision);
+  }
+
+  /** 会話と、その問い・答え・道具の結果を消す。走っている回は止め、終わるのを待つ。使用量は残る */
+  async forget(conversationId: string): Promise<void> {
+    return (await this.core()).forget(conversationId);
   }
 
   async status(): Promise<{ prefix: string; inflight: number }> {

@@ -1,4 +1,5 @@
-import { UNHOOKED } from "./ledger.ts";
+import { type Wait, waitedMs } from "./approval.ts";
+import { UNHOOKED, type UsageOwner } from "./ledger.ts";
 import { isRefusal } from "./refusal.ts";
 import type {
   Answer,
@@ -10,6 +11,7 @@ import type {
   ToolFailure,
   ToolUse,
   TraceCall,
+  WatchEvent,
 } from "./types.ts";
 
 export type Stop = { reason: StopReason; message: string | null };
@@ -30,6 +32,8 @@ export class LiveRun<S extends Shape> implements Run<S> {
   responses = 0;
   wrote = false;
   stopped: Stop | null = null;
+  /** 途中で止めて締めた理由。鍵の前で断られた回は、stopped が無くてもここに入る */
+  ended: StopReason | null = null;
   modelError: string | null = null;
   /** review が投げた。pi は例外を飲み込んで答えを通すので、締めるときに失敗にする */
   gateError: string | null = null;
@@ -47,10 +51,16 @@ export class LiveRun<S extends Shape> implements Run<S> {
   readonly cleared = new Set<string>();
   /** beforeTool が投げ、走らせなかった道具 */
   readonly blocked = new Map<string, { use: ToolUse; cause: unknown }>();
+  /** 頼んだ側の回。道具の delegate で始まった回にだけある */
+  readonly parent: LiveRun<S> | null;
+  /** 承認を待っている道具の callId */
+  readonly waiting = new Set<string>();
+  /** この会話で承認を待った区間。時間の上限に数えない */
+  waits: Wait[] = [];
   readonly #calls = new Map<string, TraceCall>();
   readonly #failures = new Map<string, ToolFailure>();
 
-  constructor(o: Omit<Run<S>, "calls"> & { limits: Limits; once: boolean }) {
+  constructor(o: Omit<Run<S>, "calls"> & { limits: Limits; once: boolean; parent?: LiveRun<S> | null }) {
     this.requestId = o.requestId;
     this.runId = o.runId;
     this.conversationId = o.conversationId;
@@ -61,6 +71,36 @@ export class LiveRun<S extends Shape> implements Run<S> {
     this.notes = o.notes;
     this.limits = o.limits;
     this.once = o.once;
+    this.parent = o.parent ?? null;
+  }
+
+  emit: (event: WatchEvent) => void = () => {};
+
+  begin(callId: string, name: string): void {
+    this.doing.set(callId, name);
+    this.emit({ type: "tool", name, state: "start" });
+  }
+
+  end(callId: string): void {
+    const name = this.doing.get(callId);
+    if (this.doing.delete(callId) && name !== undefined) this.emit({ type: "tool", name, state: "end" });
+  }
+
+  /** 書いた。頼まれた回が書いたら、頼んだ側もやり直さない */
+  markWrote(): void {
+    this.wrote = true;
+    this.parent?.markWrote();
+  }
+
+  /** 使用量の行の持ち主。頼まれた回の分は、頼んだ側の行にする */
+  get owner(): UsageOwner {
+    const { runId, kind, attempt, parent } = this;
+    return parent ? { runId: parent.runId, kind, attempt, subRun: runId } : { runId, kind, attempt };
+  }
+
+  /** 人の承認だけを待っている */
+  get parked(): boolean {
+    return this.waiting.size > 0 && this.idle && this.stopped === null;
   }
 
   /** 応答も道具も待っていない */
@@ -97,7 +137,7 @@ export class LiveRun<S extends Shape> implements Run<S> {
 
   late(now: number): boolean {
     const { deadlineMs } = this.limits;
-    return deadlineMs !== null && now >= this.now + deadlineMs;
+    return deadlineMs !== null && now >= this.now + deadlineMs + waitedMs(this.waits, this.now, now);
   }
 }
 

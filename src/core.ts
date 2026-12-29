@@ -10,10 +10,12 @@ import {
   type SettledSubmissionRecord,
   type Storage,
   type Submission,
+  type TaskId,
   type SubmissionId,
   type ToolRegistration,
   type Wake,
 } from "@earendil-works/pi-durable";
+import { Decided, waitedMs } from "./approval.ts";
 import { byteLength, type ConvRow, MAX_STORED_BYTES, type RunLedger, type RunRow, TOO_LONG, UNHOOKED } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
@@ -23,11 +25,14 @@ import { buildRegistry, haltIfIdle, untilAborted } from "./registry.ts";
 import { answerOf, LiveRun, refusedCount, type Stop } from "./run.ts";
 import type {
   App,
+  Approval,
   AskInput,
   AskResult,
   Block,
   Closing,
+  Delegated,
   End,
+  Looked,
   Progress,
   RetryBlock,
   Shape,
@@ -35,6 +40,7 @@ import type {
   Verdict,
 } from "./types.ts";
 import { totalsOf } from "./usage.ts";
+import { finishedStream, Watchers } from "./watch.ts";
 import { within } from "./within.ts";
 
 export type CoreOptions<S extends Shape> = {
@@ -151,6 +157,11 @@ export class RuntimeCore<S extends Shape> {
   readonly #runs = new Map<number, LiveRun<S>>();
   /** 止めると言われた回と、その時刻。始まる前・列で待っている間・やり直しに移る間も覚えておく */
   readonly #halted = new Map<string, number>();
+  readonly #watchers = new Watchers();
+  /** 道具の delegate で始まった回の、頼んだ側。requestId で引く */
+  readonly #parents = new Map<string, LiveRun<S>>();
+  /** 決めたことを書いてから、眠っている道具が起きるまで */
+  #deciding = 0;
   readonly #metering: Metering<S>;
   readonly #models: ReturnType<typeof runtimeModels>;
   readonly #tools: Record<string, ToolRegistration>;
@@ -193,6 +204,11 @@ export class RuntimeCore<S extends Shape> {
           haltIfIdle(run, () => void this.#stopRun(id, run));
         }
       },
+      (session, event) => {
+        if (!o.app.drafts || (event.type !== "start" && event.type !== "text_delta")) return;
+        const run = [...this.#runs.values()].find((r) => r.session === session);
+        run?.emit(event.type === "start" ? { type: "reset" } : { type: "text", text: event.delta });
+      },
     );
     const built = buildRegistry<S>(o.app.tools, {
       hooks: o.app,
@@ -200,6 +216,13 @@ export class RuntimeCore<S extends Shape> {
       ledger: o.ledger,
       metering: this.#metering,
       stop: (id, run) => void this.#stopRun(id, run),
+      delegate: (run, key, task) => this.#delegate(run, key, task),
+      abandon: (run, callId) => {
+        const from = `${childPrefix(run)}${callId}/`;
+        this.#stopChildren(run.runId, (id) => id.startsWith(from)).catch((cause) =>
+          log("agent.abort_failed", { runId: run.runId, reason: reasonOf(cause) }),
+        );
+      },
     });
     this.#registry = built.registry;
     this.#tools = built.tools;
@@ -215,10 +238,21 @@ export class RuntimeCore<S extends Shape> {
 
   /** 月をまたいで落ちた回は、始めた月の表でしか続きを走らせられない。月の切り替えは次の回がする */
   async #prefixToOpen(): Promise<string> {
-    const limit = this.#now() - STALE_MS;
-    const rows = await this.#o.ledger.running();
-    const row = rows.find((r) => r.pi_conv !== null && r.started_at >= limit);
+    let row: RunRow | undefined;
+    for (const r of await this.#o.ledger.running()) {
+      if (r.pi_conv === null || (await this.#stale(r))) continue;
+      row = r;
+      break;
+    }
     return row ? prefixOfMonth(row.month) : this.#prefix;
+  }
+
+  /** 承認を待った分を除いて、30分たっても終わらない */
+  async #stale(row: RunRow): Promise<boolean> {
+    const now = this.#now();
+    if (row.started_at >= now - STALE_MS) return false;
+    const waited = waitedMs(await this.#o.ledger.waitsOf(row.conv_key), row.started_at, now);
+    return row.started_at + waited < now - STALE_MS;
   }
 
   get prefix(): string {
@@ -269,7 +303,9 @@ export class RuntimeCore<S extends Shape> {
   wake(): Wake {
     if (this.#rotating) return { active: true };
     const w = this.#harness.wake();
-    return this.#inflight > 0 ? { ...w, active: true } : w;
+    // 人の承認だけを待つ回は、見張らなくてよい。期限か decide で起きる
+    const parked = [...this.#runs.values()].filter((r) => r.parked).length;
+    return this.#inflight > parked || this.#deciding > 0 ? { ...w, active: true } : w;
   }
 
   /** 走っている回は締めずに手を離す。開き直せば続きから締まる */
@@ -351,6 +387,10 @@ export class RuntimeCore<S extends Shape> {
   /** 始める。同じ requestId の2回目は、回を増やさず前の回を返す */
   async start(a: AskInput<S>): Promise<Started<S>> {
     if (this.#closed) throw new Error("閉じています");
+    // 保存の1行に入らない問いを通すと、保存の失敗で実体ごと落ちる
+    if (a.images?.length && tooLarge([a.images, a.preface, a.text])) {
+      throw new Error("画像が大きすぎます");
+    }
     const runId = a.runId ?? crypto.randomUUID();
     const now = a.now ?? this.#now();
     const claim = await this.#o.ledger.claim({
@@ -362,10 +402,12 @@ export class RuntimeCore<S extends Shape> {
       context: a.context,
       notes: a.notes,
       once: a.once === true,
+      parentRun: this.#parents.get(a.requestId)?.runId ?? null,
     });
     if (claim.state === "conflict") return claim;
     if (claim.state === "exists") {
       const { row } = claim;
+      if (row.forget !== 0) return { state: "expired", runId: row.run_id };
       if (row.status === "running") {
         return { state: "running", runId: row.run_id, result: this.#live.get(a.requestId) };
       }
@@ -376,21 +418,117 @@ export class RuntimeCore<S extends Shape> {
     return { state: "new", result };
   }
 
+  async result(requestId: string): Promise<Looked<S>> {
+    const row = await this.#o.ledger.run(requestId);
+    if (!row || row.forget !== 0) return { state: "unknown" };
+    if (row.status === "running") return { state: "running", runId: row.run_id };
+    if (row.result_json === null) return { state: "expired", runId: row.run_id };
+    return { state: "done", result: JSON.parse(row.result_json) as AskResult<S> };
+  }
+
   async progress(requestId: string): Promise<Progress | null> {
     const row = await this.#o.ledger.run(requestId);
     if (!row) return null;
     const run = this.#liveOf(requestId)?.[1];
+    const approvals = run?.waiting.size ? await this.approvals(requestId) : [];
     return {
       state: row.status === "running" ? "running" : "done",
       calls: run?.calls.map((c) => c.name) ?? [],
       doing: run ? [...run.doing.values()] : [],
+      ...(approvals.length > 0 ? { approvals } : {}),
     };
+  }
+
+  approvals(requestId?: string): Promise<Approval[]> {
+    return this.#o.ledger.approvals(Date.now(), requestId);
+  }
+
+  async decide(
+    requestId: string,
+    callId: string,
+    { approve, reason }: { approve: boolean; reason?: string },
+  ): Promise<boolean> {
+    // 書いてから起こすまでに落ちても、見張りが開き直して起こす
+    this.#deciding++;
+    try {
+      await this.#o.onActivity?.();
+      const row = await this.#o.ledger.decide(requestId, callId, {
+        approve,
+        note: reason ?? null,
+        now: Date.now(),
+      });
+      if (!row) return false;
+      await this.#harness.signal(row.task_id as TaskId, Decided, callId, { approve }, ctx);
+      return true;
+    } finally {
+      this.#deciding--;
+      if (!this.#closed) await this.#o.onActivity?.();
+    }
+  }
+
+  /** 落ちて道具が走り直すと、同じ番号になり、前の続きに合流する */
+  async #delegate(run: LiveRun<S>, key: string, task: Delegated<S>): Promise<AskResult<S>> {
+    const requestId = `${childPrefix(run)}${key}`;
+    this.#parents.set(requestId, run);
+    try {
+      return await this.ask({
+        ...task,
+        requestId,
+        conversationId: requestId,
+        context: run.context,
+        once: true,
+        now: this.#now(),
+      });
+    } finally {
+      this.#parents.delete(requestId);
+    }
+  }
+
+  async #stopChildren(runId: string, which: (requestId: string) => boolean = () => true): Promise<void> {
+    for (const child of await this.#o.ledger.children(runId)) {
+      if (which(child.request_id)) await this.stop(child.request_id);
+    }
+  }
+
+  async forget(conversationId: string): Promise<void> {
+    const running = await this.#o.ledger.forget(conversationId);
+    await this.#o.onActivity?.();
+    for (const requestId of running) await this.stop(requestId);
+    await Promise.allSettled(running.map((id) => this.#live.get(id)));
+    await this.#purge();
+    await this.#o.onActivity?.();
+  }
+
+  /** 消す印の付いた回を消す。pi の会話が止まり切ってから、行を消す */
+  async #purge(): Promise<void> {
+    const rows = await this.#o.ledger.forgotten();
+    if (rows.length === 0 || this.#closed) return;
+    for (const { pi_conv, month } of rows) {
+      if (pi_conv === null || month !== monthOf(this.#prefix)) continue;
+      const conv = await this.#harness.conversation(pi_conv as ConversationId, ctx);
+      await conv?.abort(ctx);
+    }
+    await this.#o.ledger.purge(rows);
+    log("agent.conversation_forgotten", { runs: rows.length });
+  }
+
+  /** 回の途中を流す。無い回は null、もう締めた回は done だけ。実体が落ちると切れるので、呼び直す */
+  async watch(requestId: string): Promise<ReadableStream<Uint8Array> | null> {
+    const row = await this.#o.ledger.run(requestId);
+    if (!row || row.forget !== 0) return null;
+    if (row.status !== "running" || !this.#live.has(requestId)) return finishedStream();
+    const doing = this.#liveOf(requestId)?.[1].doing.values() ?? [];
+    return this.#watchers.open(
+      requestId,
+      [...doing].map((name) => ({ type: "tool", name, state: "start" })),
+    );
   }
 
   /** 次の要求と道具を出さずに締める。いま待っている応答と道具は、使用量を残すため終わりまで受ける。もう締めた回なら false。まだ届いていない回は、届いたときに締める */
   async stop(requestId: string): Promise<boolean> {
     const { ledger } = this.#o;
-    if ((await ledger.run(requestId)) && !(await ledger.halt(requestId))) return false;
+    const row = await ledger.run(requestId);
+    if (row && !(await ledger.halt(requestId))) return false;
     const now = this.#now();
     for (const [id, at] of this.#halted) {
       if (at < now - HALT_KEEP_MS && !this.#live.has(id)) this.#halted.delete(id);
@@ -402,6 +540,8 @@ export class RuntimeCore<S extends Shape> {
       run.stopped = { reason: "user", message: null };
       await this.#stopRun(id, run);
     }
+    // 頼んだ側は道具の終わりを待つので、頼まれた回を先に止める
+    if (row) await this.#stopChildren(row.run_id);
     return true;
   }
 
@@ -427,6 +567,7 @@ export class RuntimeCore<S extends Shape> {
       if (this.#lines.get(conversationId) === tail) this.#lines.delete(conversationId);
       this.#live.delete(requestId);
       this.#halted.delete(requestId);
+      this.#watchers.end(requestId);
     });
     return result;
   }
@@ -444,6 +585,7 @@ export class RuntimeCore<S extends Shape> {
           ...emptyResult<S>(runId),
           status: blocked.status,
           error: blocked.message,
+          stopReason: "spend",
         });
       }
       const first = await this.#attempt(a, this.#liveRun(a, now, runId, 1));
@@ -531,17 +673,20 @@ export class RuntimeCore<S extends Shape> {
       notes: structuredClone(a.notes),
       limits: this.#o.app.limits(a.kind),
       once: a.once === true,
+      parent: this.#parents.get(a.requestId) ?? null,
     });
   }
 
   async #sessionOf(conv: Conversation): Promise<string | null> {
-    if (!this.#o.app.compaction) return null;
+    const { compaction, drafts } = this.#o.app;
+    if (!compaction && !drafts) return null;
     return conv.commit(async (tx) => (await tx.doc(ProviderDoc, conv.id)).sessionId, ctx);
   }
 
   /** 1回の試行。先に締められていた回（長く動かず止めた回）なら undefined */
   async #attempt(a: AskInput<S>, run: LiveRun<S>): Promise<Attempt<S> | undefined> {
     const { ledger, app } = this.#o;
+    run.waits = await ledger.waitsOf(run.conversationId);
     const { conv, fresh } = await this.#conversation(a, run.now, run.attempt);
     const history = fresh ? await within(historyOf(a)) : undefined;
     const cut = (): "late" | "user" | null =>
@@ -575,9 +720,13 @@ export class RuntimeCore<S extends Shape> {
         run.stopped = { reason, message: null };
         return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh !== undefined, unsent: true };
       }
+      const text = [history, a.preface, a.text].filter(Boolean).join("\n\n");
+      const content = a.images?.length
+        ? [...a.images.map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType })), { type: "text" as const, text }]
+        : text;
+      if (typeof content !== "string" && tooLarge(content)) throw new Error("画像が大きすぎます");
       // 前のやり取りを付ける前に対応を書くと、ここまでに落ちたとき、空の会話の続きになる
       if (fresh && !a.once) await ledger.putConversation(fresh);
-      const content = [history, a.preface, a.text].filter(Boolean).join("\n\n");
       const submission = await conv
         .submit({ type: "input", content, requestId: a.requestId }, ctx)
         .catch(async (cause: unknown) => {
@@ -638,6 +787,7 @@ export class RuntimeCore<S extends Shape> {
         (await this.#metering.stopReason(run)) === null,
     };
     run.gate = this.#o.app.gate(spec, gateRun, state);
+    run.emit = (event) => this.#watchers.emit(run.requestId, event);
     this.#runs.set(conv.id, run);
   }
 
@@ -674,6 +824,7 @@ export class RuntimeCore<S extends Shape> {
     let verdict: Verdict<S> | Broken;
     let state: S["gateState"];
     try {
+      run.ended = end.kind === "stopped" ? end.reason : null;
       verdict = await within(run.gate.verdict(end));
       state = run.gate.state();
       JSON.stringify(state);
@@ -760,6 +911,7 @@ export class RuntimeCore<S extends Shape> {
         refused: refusedCount(calls),
         failures: run.failures,
         ...(retriedWith === undefined ? {} : { retriedWith }),
+        ...(run.ended === null ? {} : { stopReason: run.ended }),
         extra: last.extra,
       },
       last.flags,
@@ -789,6 +941,8 @@ export class RuntimeCore<S extends Shape> {
     });
     if (!wrote) return this.#closedResult(requestId, a.runId, result);
     const row = await ledger.run(requestId);
+    // 頼んだ道具が時間切れや打ち切りで先に終わっていると、頼まれた回だけが残る
+    if (this.#opened) await this.#stopChildren(a.runId);
     // 問い・答え・題は残さない。追うのに要る印と数だけ
     log("agent.run_done", {
       runId: result.runId,
@@ -841,9 +995,12 @@ export class RuntimeCore<S extends Shape> {
         usage: result.usage,
         startedAt: row.started_at,
         ...(result.retriedWith === undefined ? {} : { retriedWith: result.retriedWith }),
+        ...(result.stopReason === undefined ? {} : { stopReason: result.stopReason }),
       });
       await within(told, SETTLE_TIMEOUT_MS);
-      if (!this.#closed) await ledger.settled(row);
+      if (this.#closed) return;
+      await ledger.settled(row);
+      if ((await ledger.run(row.request_id))?.forget) await this.#purge();
     } catch (cause) {
       if (this.#closed) return;
       log("agent.settle_failed", { runId: row.run_id, reason: reasonOf(cause) });
@@ -859,13 +1016,13 @@ export class RuntimeCore<S extends Shape> {
       if (this.#closed) return;
       await this.#deliver(row);
     }
+    await this.#purge();
     if (!app.keepTurns && !this.#closed) await ledger.dropResults(now);
   }
 
   /** 落ちる前の回を取り直す。pi を走らせる前に範囲を作り直し、道具・使用量・上限・検査が続きでも働くようにする */
   async #recover(): Promise<void> {
     const { ledger, app } = this.#o;
-    const now = this.#now();
     for (let row of await ledger.running()) {
       let found: Found;
       try {
@@ -887,7 +1044,9 @@ export class RuntimeCore<S extends Shape> {
         await this.#interrupt(row, await this.#continues(row));
         continue;
       }
-      if (!found || row.started_at < now - STALE_MS) {
+      // 親は先に始まっているので、続けるかはもう決まっている
+      const orphan = row.parent_run !== null && !(await ledger.isRunning(row.parent_run));
+      if (!found || orphan || (await this.#stale(row))) {
         await this.#interrupt(row);
         if (found) this.#abandoned.push(found.conv);
         continue;
@@ -902,6 +1061,7 @@ export class RuntimeCore<S extends Shape> {
         this.#abandoned.push(found.conv);
         continue;
       }
+      run.waits = await ledger.waitsOf(row.conv_key);
       run.session = await this.#sessionOf(found.conv);
       // やり直しの準備中に止めた回は、1回目の答えがもう出ている
       const answered = row.retrying === 1 && row.attempt !== RETRY_ATTEMPT && found.settled;
@@ -936,6 +1096,7 @@ export class RuntimeCore<S extends Shape> {
         : JSON.parse(row.notes_json)) as S["notes"],
       limits: this.#o.app.limits(row.kind),
       once: row.once === 1,
+      parent: [...this.#runs.values()].find((r) => r.runId === row.parent_run) ?? null,
     });
     run.responses = row.responses;
     run.gateError = row.gate_error;
@@ -1013,6 +1174,7 @@ export class RuntimeCore<S extends Shape> {
     await this.#finish(row.request_id, {
       ...emptyResult<S>(row.run_id),
       error: INTERRUPTED,
+      ...(row.halted === 1 ? { stopReason: "user" as const } : {}),
       calls,
       refused: refusedCount(calls),
       failures: all.flatMap((c) => (c.failed ? [{ name: c.name, reason: c.result }] : [])),
@@ -1023,9 +1185,9 @@ export class RuntimeCore<S extends Shape> {
   /** 30分たっても終わらない回を止める */
   async expire(): Promise<void> {
     await this.#rotating?.catch(() => {});
-    const limit = this.#now() - STALE_MS;
     for (const row of await this.#o.ledger.running()) {
-      if (row.started_at >= limit) continue;
+      const orphan = row.parent_run !== null && !(await this.#o.ledger.isRunning(row.parent_run));
+      if (!orphan && !(await this.#stale(row))) continue;
       await this.#interrupt(row);
       const found = await this.#find(row);
       if (found && found !== "unsent") this.#abort(found.conv);
@@ -1036,6 +1198,10 @@ export class RuntimeCore<S extends Shape> {
 /** 上のモデルに1本も出さないまま止まったやり直しなら、その理由 */
 const unasked = <S extends Shape>({ stopped, asked }: LiveRun<S>): RetryBlock | null =>
   stopped === null || asked ? null : stopped.reason === "late" ? "late" : "unstarted";
+
+const tooLarge = (value: unknown): boolean => byteLength(JSON.stringify(value)) > MAX_STORED_BYTES;
+
+const childPrefix = (run: { requestId: string; attempt: number }): string => `${run.requestId}/${run.attempt}/`;
 
 const stopped = (s: Stop): End => ({ kind: "stopped", ...s });
 

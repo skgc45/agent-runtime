@@ -1,6 +1,7 @@
-import type { AssistantMessage, CredentialStore } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, CredentialStore } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { patient } from "./stall.ts";
 import type { ModelOptions } from "./types.ts";
 
 const PROVIDER = "anthropic";
@@ -52,6 +53,8 @@ export function runtimeModels(
     signal: AbortSignal | undefined,
     send: () => Promise<AssistantMessage>,
   ) => Promise<AssistantMessage>,
+  /** 会話の応答の途中。要約の応答は来ない */
+  heard: (session: string | undefined, event: AssistantMessageEvent) => void,
 ) {
   const capped = (provider: Anthropic, id: string, cap?: number): Anthropic => {
     const limit = <M extends { id: string; maxTokens: number; compat?: object }>(m: M): M => ({
@@ -62,7 +65,7 @@ export function runtimeModels(
         ? {}
         : { compat: { ...m.compat, supportsMessageThreads: o.messageThreads } }),
     });
-    const send = o.fetch ? { fetch: o.fetch } : {};
+    const send = { fetch: patient((...a) => (o.fetch ?? fetch)(...a), o.idleTimeoutMs) };
     return {
       ...provider,
       id,
@@ -80,10 +83,21 @@ export function runtimeModels(
     models.setProvider(capped(base, providerFor(cap, o.customCaps), cap));
   }
   // pi が completeSimple を使うのは会話の要約だけで、要約は回のフックを通らない
-  const complete = models.completeSimple.bind(models);
+  const stream = models.streamSimple.bind(models);
   models.completeSimple = (model, context, options) =>
     summarize(options?.sessionId, options?.signal, async () =>
-      markCut(await complete(model, context, options)),
+      markCut(await stream(model, context, options).result()),
     );
+  models.streamSimple = (model, context, options) => {
+    const events = stream(model, context, options);
+    const each = events[Symbol.asyncIterator].bind(events);
+    events[Symbol.asyncIterator] = async function* () {
+      for await (const event of { [Symbol.asyncIterator]: each }) {
+        heard(options?.sessionId, event);
+        yield event;
+      }
+    };
+    return events;
+  };
   return models;
 }

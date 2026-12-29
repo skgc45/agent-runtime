@@ -45,7 +45,7 @@ export class Metering<S extends Shape> {
     const costUsd = worstUsd(model, payload);
     const open = this.#reservations.get(conversationId);
     if (open !== undefined) return this.#ledger.rereserve(open, costUsd);
-    const id = await this.#ledger.reserve(run ?? UNTRACKED, {
+    const id = await this.#ledger.reserve(run?.owner ?? UNTRACKED, {
       model: model.id,
       costUsd,
       now: this.#now(),
@@ -69,7 +69,7 @@ export class Metering<S extends Shape> {
     // 応答が途中で切れると、出力の数が届かないまま終わる。見込みの行を残す
     const broken = message.stopReason === "error" && message.rawStopReason === undefined;
     if (broken && u.totalTokens > 0 && reservation !== undefined) return;
-    await this.#ledger.record(run ?? UNTRACKED, {
+    await this.#ledger.record(run?.owner ?? UNTRACKED, {
       model: message.model,
       input: u.input,
       output: u.output,
@@ -83,12 +83,12 @@ export class Metering<S extends Shape> {
   }
 
   addTool(run: LiveRun<S>, usage: UsageNumbers): Promise<void> {
-    return this.#ledger.record(run, { ...usage, now: this.#now(), source: "tool" });
+    return this.#ledger.record(run.owner, { ...usage, now: this.#now(), source: "tool" });
   }
 
   /** 会話の要約に使った分。往復に数えず、最後のモデルも替えない */
   addSummary(run: LiveRun<S> | undefined, { model, usage: u }: AssistantMessage): Promise<void> {
-    return this.#ledger.record(run ?? UNTRACKED, {
+    return this.#ledger.record(run?.owner ?? UNTRACKED, {
       model,
       input: u.input,
       output: u.output,
@@ -111,6 +111,9 @@ export class Metering<S extends Shape> {
 
   /** 回の時間・額の上限。上のモデルでのやり直しの1本目は、アプリが roomForRetry で許した額なので、額では止めない */
   async overLimit(run: LiveRun<S>): Promise<Stop | null> {
+    // 頼まれた回は、頼んだ側の上限も超えない
+    const above = run.parent ? await this.overLimit(run.parent) : null;
+    if (above) return above;
     if (run.late(this.#now())) return { reason: "late", message: null };
     if (run.attempt > 1 && run.responses === 0) return null;
     return (await this.overCap(run)) ? { reason: "cap", message: null } : null;
