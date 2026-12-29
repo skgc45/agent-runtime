@@ -93,7 +93,17 @@ approvalTtlMs: 3_600_000, // 省くと24時間。過ぎたら断ったことに�
 | `progress`・`watch` | 途中経過。`watch` は1行に1つの JSON（`WatchEvent`）を流す。文は `drafts: true` のときだけで、検査を通す前のもの |
 | `stop(requestId)` | 途中で止める |
 | `approvals`・`decide` | 承認を待っている道具の一覧と、承認・断り |
+| `turns(conversationId)`・`runs(filter)`・`usage(month)` | 残してある問いと答え、回の一覧、月に使った分。表を SQL で直接読まずに、これを使う |
 | `forget(conversationId)` | 会話と本文を消す。走っている回は止め、終わるのを待つ |
+
+答えを決まった形で受け取るときは、`outputs` に形を登録し、`ask` に名前を渡す。合わなければ2回まで書き直させ、それでも違えば失敗にする（`retry` があれば上のモデルでやり直す）。`gate` の検査は、形の合った答えにだけかかる。
+
+```ts
+outputs: { plan: z.object({ ids: z.array(z.string()) }) },
+// …
+const r = await host.ask({ …, output: "plan" });
+r.output; // { ids: […] }。型は unknown なので、アプリで決める
+```
 
 道具から別の会話に頼むときは `scope.delegate` を使う。落ちたら道具が走り直して前の続きに合流するので、`replay: true` の道具にし、頼む順を毎回同じにするか `key` を付ける。中の回が長ければ `timeoutMs` を延ばす。
 
@@ -113,7 +123,7 @@ run: async (input, scope) => {
 - 検査・`history`・`spend` の口も、5分返らなければ失敗として扱う。`onSweep` は20秒で待つのをやめ、裏で続ける
 - `onSettled` は同じ回で2度来ることがある。`runId` で何度来ても同じ結果になるように書く
 - `beforeTool` と `afterTool` は、途中で落ちると同じ呼び出しで2度来ることがある。記録は `runId` と `callId` で重ならないように書く
-- `result`・`progress`・`watch`・`stop`・`approvals`・`decide` は `requestId` だけで回を引き、`forget` は `conversationId` だけで会話を引く。誰のものかは見ない。番号に使う人のIDを入れるなどして、アプリが分ける
+- `result`・`progress`・`watch`・`stop`・`approvals`・`decide` は `requestId` だけで回を引き、`forget`・`turns` は `conversationId` だけで会話を引く。`runs` と `usage` は、その Durable Object の全部が対象になる。どれも誰のものかは見ない。番号に使う人のIDを入れるなどして、アプリが分ける
 - 承認を待つ道具があると `ask` は決まるまで返らない。`start` で始めて `result` で受け取る。同じ会話の次の問いは、決まるまで列で待つ
 - 止めた理由は `stopReason`（結果と通知の両方）で見分ける。`error` の文で比べない
 - `alarm` を渡し忘れると、落ちた回の再開も通知の送り直しも動かない
