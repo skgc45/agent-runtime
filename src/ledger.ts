@@ -1,8 +1,19 @@
 import type { Wait } from "./approval.ts";
-import { jstMonth } from "./jst.ts";
+import { JST_OFFSET_MS, jstMonth } from "./jst.ts";
 import { expiredMonths, prefixOfMonth } from "./prefix.ts";
 import { purgeConversations } from "./purge.ts";
-import type { Approval, ToolFailure, TraceCall, UsageNumbers } from "./types.ts";
+import type {
+  Approval,
+  AskResult,
+  RunFilter,
+  RunView,
+  Shape,
+  ToolFailure,
+  TraceCall,
+  Turn,
+  UsageNumbers,
+  UsageReport,
+} from "./types.ts";
 import type { UsageRow } from "./usage.ts";
 
 type Value = string | number | null;
@@ -89,6 +100,7 @@ const ADDED: Record<string, Record<string, string>> = {
     first_json: "text",
     parent_run: "text",
     forget: "integer not null default 0",
+    output: "text",
   },
   rt_call: { failed: "integer not null default 0", unhooked: "integer not null default 0" },
   usage_event: { source: "text not null default 'model'", sub_run: "text" },
@@ -112,6 +124,10 @@ const inputOf = (json: string): unknown => {
 };
 
 export const byteLength = (text: string): number => new TextEncoder().encode(text).length;
+
+const PAGE = 50;
+const PAGE_MAX = 200;
+const pageOf = (limit = PAGE): number => Math.min(Math.max(Math.trunc(limit), 1), PAGE_MAX);
 
 const RESULT_KEEP_MS = 60 * 60_000;
 const NOTIFY_MIN_MS = 60_000;
@@ -155,6 +171,8 @@ export type RunRow = {
   parent_run: string | null;
   /** 会話を消すと言われた。締まって通知が届いたら、行ごと消す */
   forget: number;
+  /** 頼まれた答えの形の名前 */
+  output: string | null;
 };
 
 export type ApprovalRow = {
@@ -294,6 +312,7 @@ export class RunLedger {
     notes: object;
     once: boolean;
     parentRun?: string | null;
+    output?: string | null;
   }): Promise<Claim> {
     return this.#db.transaction(async (tx): Promise<Claim> => {
       const row = await tx.get<RunRow>("select * from rt_run where request_id = ?", a.requestId);
@@ -317,8 +336,8 @@ export class RunLedger {
       );
       if (other) return { state: "conflict" };
       await tx.run(
-        `insert into rt_run (request_id, conv_key, kind, run_id, month, attempt, status, started_at, budget_left, context_json, notes_json, once, parent_run)
-         values (?, ?, ?, ?, ?, 1, 'running', ?, 0, ?, ?, ?, ?)`,
+        `insert into rt_run (request_id, conv_key, kind, run_id, month, attempt, status, started_at, budget_left, context_json, notes_json, once, parent_run, output)
+         values (?, ?, ?, ?, ?, 1, 'running', ?, 0, ?, ?, ?, ?, ?)`,
         a.requestId,
         a.convKey,
         a.kind,
@@ -329,6 +348,7 @@ export class RunLedger {
         JSON.stringify(a.notes),
         a.once ? 1 : 0,
         a.parentRun ?? null,
+        a.output ?? null,
       );
       return { state: "new" };
     });
@@ -859,6 +879,75 @@ export class RunLedger {
       jstMonth(now),
     );
     return row?.usd ?? 0;
+  }
+
+  /** 新しい方から limit 件を、古い順で返す */
+  async turns(convKey: string, a: { limit?: number; before?: number } = {}): Promise<Turn[]> {
+    const rows = await this.#db.all<Omit<Turn, "flags" | "requestId"> & { flags: string | null; request_id: string | null }>(
+      "select seq, role, text, at, flags, request_id from turn where conv_key = ? and seq < ? order by seq desc limit ?",
+      convKey,
+      a.before ?? Number.MAX_SAFE_INTEGER,
+      pageOf(a.limit),
+    );
+    return rows.reverse().map(({ request_id, flags, ...r }) => ({
+      ...r,
+      flags: flags === null ? [] : (JSON.parse(flags) as string[]),
+      requestId: request_id,
+    }));
+  }
+
+  /** 新しい順 */
+  async runs<S extends Shape>(a: RunFilter = {}): Promise<RunView<S>[]> {
+    const rows = await this.#db.all<RunRow>(
+      `select * from rt_run
+       where forget = 0 and conv_key = coalesce(?, conv_key) and kind = coalesce(?, kind) and started_at >= ?
+       order by started_at desc, rowid desc limit ?`,
+      a.conversationId ?? null,
+      a.kind ?? null,
+      a.since ?? 0,
+      pageOf(a.limit),
+    );
+    return rows.map((r) => {
+      const result = r.result_json === null ? null : (inputOf(r.result_json) as AskResult<S> | null);
+      return {
+        requestId: r.request_id,
+        runId: r.run_id,
+        conversationId: r.conv_key,
+        kind: r.kind,
+        startedAt: r.started_at,
+        finishedAt: r.finished_at,
+        ...(r.parent_run === null ? {} : { parentRunId: r.parent_run }),
+        ...(r.status === "running"
+          ? { state: "running" as const }
+          : result === null
+            ? { state: "expired" as const }
+            : { state: "done" as const, result }),
+      };
+    });
+  }
+
+  /** month は日本時間の YYYYMM */
+  async usage(month: string): Promise<UsageReport> {
+    const sums = await this.#db.get<Omit<UsageReport, "month" | "byKind" | "byModel" | "byDay">>(
+      `select coalesce(sum(input), 0) as inputTokens, coalesce(sum(output), 0) as outputTokens,
+              coalesce(sum(cache_read), 0) as cacheReadTokens, coalesce(sum(cache_write), 0) as cacheWriteTokens,
+              coalesce(sum(cost_usd), 0) as usd,
+              coalesce(sum(case when reserved = 1 then cost_usd end), 0) as reservedUsd,
+              count(distinct run_id) as runs,
+              count(distinct case when attempt > 1 then run_id end) as retried
+       from usage_event where month = ?`,
+      month,
+    );
+    if (!sums) throw new Error("使用量を読めませんでした");
+    const by = async (column: string): Promise<Record<string, number>> => {
+      const rows = await this.#db.all<{ k: string; usd: number }>(
+        `select ${column} as k, sum(cost_usd) as usd from usage_event where month = ? group by 1 order by 1`,
+        month,
+      );
+      return Object.fromEntries(rows.map((r) => [r.k, r.usd]));
+    };
+    const day = `date((at + ${JST_OFFSET_MS}) / 1000, 'unixepoch')`;
+    return { month, ...sums, byKind: await by("kind"), byModel: await by("model"), byDay: await by(day) };
   }
 
   async usageOf(runId: string): Promise<UsageRow[]> {

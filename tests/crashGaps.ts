@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import type { App } from "../src/index.ts";
 import { app, ask, calls, claudeFetch, host, never, says, sqlStorage, type Store, type TestShape, tool } from "./fake.ts";
 import type { PiReply } from "./piFake.ts";
@@ -33,7 +34,7 @@ export function dying(s: Store, limit: () => number) {
 }
 
 type Rt = ReturnType<typeof host>["rt"];
-type Scene = { replies: PiReply[]; after: PiReply; toolNames: string[]; drive?: (rt: Rt) => Promise<unknown> };
+type Scene = { replies: PiReply[]; after: PiReply; toolNames: string[]; output?: unknown; drive?: (rt: Rt) => Promise<unknown> };
 
 /** part は、落とす場所を分けて並列に確かめるための番号 */
 export function crashEverywhere(name: string, scene: Scene, part: number, parts: number) {
@@ -66,12 +67,13 @@ export function crashEverywhere(name: string, scene: Scene, part: number, parts:
         });
         const base = app({
           tools: { write: tool(write, { replay: false }), helper },
+          outputs: { plan: z.object({ n: z.number() }) },
           beforeTool: (async (use) =>
             use.name === "write" && scene.drive ? { approval: "よいか" } : undefined) as App<TestShape>["beforeTool"],
         } as Partial<App<TestShape>>);
         return host({ ...base, models: { ...base.models, fetch } }, store).rt;
       };
-      const input = ask({ toolNames: scene.toolNames });
+      const input = ask({ toolNames: scene.toolNames, ...(scene.output ? { output: "plan" } : {}) });
       const { store, state } = dying(s, () => at);
       const first = claudeFetch(scene.replies);
       let done = false;
@@ -110,6 +112,7 @@ export function crashEverywhere(name: string, scene: Scene, part: number, parts:
         continue;
       }
       if (r.status !== "ok") note(`${r.error}`);
+      if (JSON.stringify(r.output) !== JSON.stringify(scene.output)) note(`値が違う ${JSON.stringify(r.output)}`);
       if (r.failures?.length) note(`道具の失敗 ${r.failures[0]?.reason}`);
       if (write.mock.calls.length > 1) note("二重に書いた");
       const rows = s.rows<{ reserved: number }>("select reserved from usage_event");
@@ -139,4 +142,10 @@ export const delegateScene: Scene = {
   replies: [calls("helper"), calls("write", {}, "c1"), says("調べた"), says("まとめ")],
   after: says("まとめ"),
   toolNames: ["helper"],
+};
+export const outputScene: Scene = {
+  replies: [calls("write"), says("形が違う"), says('{"n":1}')],
+  after: says('{"n":1}'),
+  toolNames: ["write"],
+  output: { n: 1 },
 };

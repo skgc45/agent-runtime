@@ -46,6 +46,8 @@ export type AskInput<S extends Shape> = {
   /** 登録した値（ModelOptions.customCaps）だけ。無ければモデルごとの既定 */
   maxTokens?: number;
   gate?: S["gateSpec"];
+  /** App.outputs の名前。答えをその形の JSON で書かせ、読んだ値を result.output で返す */
+  output?: string;
   retry?: RetryProfile;
   /** 1回きりの文。会話の対応もやり取りの控えも残さない */
   once?: boolean;
@@ -101,7 +103,65 @@ export type AskResult<S extends Shape> = {
   retriedWith?: string;
   /** 途中で止めて締めた理由。終わりまで走った回と、前の版で締めた回には無い */
   stopReason?: StopReason;
+  /** output を頼み、ok で締まった回の値。形は確かめてある */
+  output?: unknown;
   extra: S["extra"] | null;
+};
+
+/** 残してある問いと答え。keepTurns が false なら無い */
+export type Turn = {
+  /** 会話の中の通し番号。続きを読むときに before へ渡す */
+  seq: number;
+  role: "user" | "assistant";
+  text: string;
+  at: number;
+  flags: string[];
+  requestId: string | null;
+};
+
+export type RunFilter = {
+  conversationId?: string;
+  kind?: string;
+  /** これ以降に始めた回 */
+  since?: number;
+  /** 無ければ50、多くて200 */
+  limit?: number;
+};
+
+/** 残してある回。道具が頼んだ回には parentRunId がある */
+export type RunView<S extends Shape> = {
+  requestId: string;
+  runId: string;
+  conversationId: string;
+  kind: S["kind"];
+  startedAt: number;
+  finishedAt: number | null;
+  parentRunId?: string;
+} & (
+  | { state: "running" | "expired" }
+  | { state: "done"; result: AskResult<S> }
+);
+
+/** 1か月に使った分。会話を消しても残る */
+export type UsageReport = {
+  /** 日本時間の YYYYMM */
+  month: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** 見込みも含めた額 */
+  usd: number;
+  /** usd のうち、応答を見ていないので見込みで足してある額 */
+  reservedUsd: number;
+  /** 使った回。道具が頼んだ回は、頼んだ側の1回に数える */
+  runs: number;
+  /** 上のモデルでやり直した回 */
+  retried: number;
+  byKind: Record<string, number>;
+  byModel: Record<string, number>;
+  /** 日本時間の YYYY-MM-DD */
+  byDay: Record<string, number>;
 };
 
 /** 呼ぶ側が持つ口。RuntimeCore も Durable Object の stub もこの形 */
@@ -188,6 +248,7 @@ export type Delegated<S extends Shape> = Pick<
   | "thinkingLevel"
   | "maxTokens"
   | "gate"
+  | "output"
 > & {
   /** 1つの道具から並べて頼むときの名前。無ければ呼んだ順の番号 */
   key?: string;
@@ -367,6 +428,8 @@ export type App<S extends Shape> = {
     scope: ToolScope<S>,
   ): Promise<string | ToolContent[] | undefined>;
   limits(kind: S["kind"]): Limits;
+  /** AskInput.output で選ぶ答えの形。走っている回がある間に消すと、その回は失敗で締まる */
+  outputs?: Record<string, z.ZodType>;
   gate(spec: S["gateSpec"] | null, run: GateRun<S>, state: S["gateState"] | null): Gate<S>;
   spend: Spend<S>;
   /** 締めた回ごとに、少なくとも1回届く。runId で何度来ても同じ結果になるように書く */

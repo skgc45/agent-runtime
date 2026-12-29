@@ -28,6 +28,10 @@ export class LiveRun<S extends Shape> implements Run<S> {
   readonly notes: S["notes"];
   readonly limits: Limits;
   readonly once: boolean;
+  /** App.outputs の名前 */
+  readonly output: string | null;
+  /** 形を確かめた答えの値 */
+  value: unknown;
   gate!: Gate<S>;
   responses = 0;
   wrote = false;
@@ -60,7 +64,7 @@ export class LiveRun<S extends Shape> implements Run<S> {
   readonly #calls = new Map<string, TraceCall>();
   readonly #failures = new Map<string, ToolFailure>();
 
-  constructor(o: Omit<Run<S>, "calls"> & { limits: Limits; once: boolean; parent?: LiveRun<S> | null }) {
+  constructor(o: Omit<Run<S>, "calls"> & { limits: Limits; once: boolean; output: string | null; parent?: LiveRun<S> | null }) {
     this.requestId = o.requestId;
     this.runId = o.runId;
     this.conversationId = o.conversationId;
@@ -71,6 +75,7 @@ export class LiveRun<S extends Shape> implements Run<S> {
     this.notes = o.notes;
     this.limits = o.limits;
     this.once = o.once;
+    this.output = o.output;
     this.parent = o.parent ?? null;
   }
 

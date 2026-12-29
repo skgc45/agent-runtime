@@ -20,6 +20,7 @@ import { byteLength, type ConvRow, MAX_STORED_BYTES, type RunLedger, type RunRow
 import { log, reasonOf } from "./log.ts";
 import { Metering } from "./metering.ts";
 import { KEY_READ_FAILED, providerFor, runtimeModels } from "./models.ts";
+import { outputHint, typedGate } from "./output.ts";
 import { monthOf, monthPrefix, prefixOfMonth } from "./prefix.ts";
 import { buildRegistry, haltIfIdle, untilAborted } from "./registry.ts";
 import { answerOf, LiveRun, refusedCount, type Stop } from "./run.ts";
@@ -160,6 +161,7 @@ export class RuntimeCore<S extends Shape> {
   readonly #watchers = new Watchers();
   /** 道具の delegate で始まった回の、頼んだ側。requestId で引く */
   readonly #parents = new Map<string, LiveRun<S>>();
+  readonly #hints = new Map<string, string>();
   /** 決めたことを書いてから、眠っている道具が起きるまで */
   #deciding = 0;
   readonly #metering: Metering<S>;
@@ -391,6 +393,8 @@ export class RuntimeCore<S extends Shape> {
     if (a.images?.length && tooLarge([a.images, a.preface, a.text])) {
       throw new Error("画像が大きすぎます");
     }
+    // 登録の無い名前や、JSON Schema にできない形は、回を始める前に断る
+    if (a.output !== undefined) this.#hintOf(a.output);
     const runId = a.runId ?? crypto.randomUUID();
     const now = a.now ?? this.#now();
     const claim = await this.#o.ledger.claim({
@@ -403,6 +407,7 @@ export class RuntimeCore<S extends Shape> {
       notes: a.notes,
       once: a.once === true,
       parentRun: this.#parents.get(a.requestId)?.runId ?? null,
+      output: a.output ?? null,
     });
     if (claim.state === "conflict") return claim;
     if (claim.state === "exists") {
@@ -416,6 +421,16 @@ export class RuntimeCore<S extends Shape> {
     }
     const result = this.#enqueue(a.conversationId, a.requestId, () => this.#run(a, now, runId));
     return { state: "new", result };
+  }
+
+  #hintOf(name: string): string {
+    const kept = this.#hints.get(name);
+    if (kept !== undefined) return kept;
+    const schema = this.#o.app.outputs?.[name];
+    if (!schema) throw new Error(`登録の無い output: ${name}`);
+    const hint = outputHint(schema);
+    this.#hints.set(name, hint);
+    return hint;
   }
 
   async result(requestId: string): Promise<Looked<S>> {
@@ -673,6 +688,7 @@ export class RuntimeCore<S extends Shape> {
       notes: structuredClone(a.notes),
       limits: this.#o.app.limits(a.kind),
       once: a.once === true,
+      output: a.output ?? null,
       parent: this.#parents.get(a.requestId) ?? null,
     });
   }
@@ -720,7 +736,8 @@ export class RuntimeCore<S extends Shape> {
         run.stopped = { reason, message: null };
         return { run, verdict: await this.#judge(run, stopped(run.stopped)), renewed: fresh !== undefined, unsent: true };
       }
-      const text = [history, a.preface, a.text].filter(Boolean).join("\n\n");
+      const hint = a.output === undefined ? undefined : this.#hintOf(a.output);
+      const text = [history, a.preface, a.text, hint].filter(Boolean).join("\n\n");
       const content = a.images?.length
         ? [...a.images.map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType })), { type: "text" as const, text }]
         : text;
@@ -786,7 +803,13 @@ export class RuntimeCore<S extends Shape> {
         run.responses < run.limits.maxTurns &&
         (await this.#metering.stopReason(run)) === null,
     };
-    run.gate = this.#o.app.gate(spec, gateRun, state);
+    const gate = this.#o.app.gate(spec, gateRun, state);
+    run.gate =
+      run.output === null
+        ? gate
+        : typedGate(this.#o.app.outputs?.[run.output], gate, gateRun.mayContinue, (value) => {
+            run.value = value;
+          });
     run.emit = (event) => this.#watchers.emit(run.requestId, event);
     this.#runs.set(conv.id, run);
   }
@@ -887,7 +910,7 @@ export class RuntimeCore<S extends Shape> {
       try {
         last = run.gate.conclude ? await within(run.gate.conclude(verdict, closing)) : verdict;
         // 保存できない答えを締める所まで通すと、開き直すたびに同じ所で落ちる
-        if (byteLength(JSON.stringify([last.answer, last.extra])) > MAX_STORED_BYTES) {
+        if (byteLength(JSON.stringify([last.answer, last.extra, run.value])) > MAX_STORED_BYTES) {
           throw new Error("答えが大きすぎて残せない");
         }
       } catch (cause) {
@@ -912,6 +935,7 @@ export class RuntimeCore<S extends Shape> {
         failures: run.failures,
         ...(retriedWith === undefined ? {} : { retriedWith }),
         ...(run.ended === null ? {} : { stopReason: run.ended }),
+        ...(last.status === "ok" && run.value !== undefined ? { output: run.value } : {}),
         extra: last.extra,
       },
       last.flags,
@@ -1096,6 +1120,7 @@ export class RuntimeCore<S extends Shape> {
         : JSON.parse(row.notes_json)) as S["notes"],
       limits: this.#o.app.limits(row.kind),
       once: row.once === 1,
+      output: row.output,
       parent: [...this.#runs.values()].find((r) => r.runId === row.parent_run) ?? null,
     });
     run.responses = row.responses;

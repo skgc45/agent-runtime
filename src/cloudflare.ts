@@ -1,10 +1,24 @@
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { RuntimeCore } from "./core.ts";
+import { jstMonth } from "./jst.ts";
 import { RunLedger, type SqlDb } from "./ledger.ts";
 import { log, reasonOf } from "./log.ts";
 import { alarmAt, dropExpired, livePrefixes } from "./prefix.ts";
-import type { App, Approval, AskInput, AskResult, Looked, Progress, Shape, Started } from "./types.ts";
+import type {
+  App,
+  Approval,
+  AskInput,
+  AskResult,
+  Looked,
+  Progress,
+  RunFilter,
+  RunView,
+  Shape,
+  Started,
+  Turn,
+  UsageReport,
+} from "./types.ts";
 import { within } from "./within.ts";
 
 const FALLBACK_MS = 60_000;
@@ -153,6 +167,24 @@ export class RuntimeHost<S extends Shape> {
   /** 会話と、その問い・答え・道具の結果を消す。走っている回は止め、終わるのを待つ。使用量は残る */
   async forget(conversationId: string): Promise<void> {
     return (await this.core()).forget(conversationId);
+  }
+
+  /** 残してある問いと答え。新しい方から limit 件（無ければ50、多くて200）を、古い順で返す */
+  async turns(conversationId: string, page?: { limit?: number; before?: number }): Promise<Turn[]> {
+    await this.core();
+    return this.ledger.turns(conversationId, page);
+  }
+
+  /** 残してある回。新しい順 */
+  async runs(filter?: RunFilter): Promise<RunView<S>[]> {
+    await this.core();
+    return this.ledger.runs<S>(filter);
+  }
+
+  /** 1か月に使った分。month は日本時間の YYYYMM で、無ければ今月 */
+  async usage(month: string = jstMonth(Date.now())): Promise<UsageReport> {
+    await this.core();
+    return this.ledger.usage(month);
   }
 
   async status(): Promise<{ prefix: string; inflight: number }> {
