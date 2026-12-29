@@ -140,6 +140,21 @@ describe("承認を待つ", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it("決めないまま止めた承認待ちは、次の回の時間の上限を延ばさない", async () => {
+    const { a } = asking({ limits: () => ({ maxTurns: 8, capUsd: null, deadlineMs: 60_000 }) });
+    a.tools["look"] = tool(async () => {
+      vi.setSystemTime(Date.now() + HOUR);
+      return "見た";
+    });
+    claude([calls("write"), calls("look"), says("遅い")]);
+    const { rt } = host(a);
+    const asked = rt.ask(input);
+    await waiting(rt);
+    await rt.stop("r1");
+    await asked;
+    expect(await rt.ask(ask({ requestId: "r2", toolNames: ["look"] }))).toMatchObject({ stopReason: "late" });
+  });
+
   it("同時に頼まれた道具は、1つずつ決められる", async () => {
     const { a, write } = asking();
     claude([

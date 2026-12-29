@@ -94,6 +94,26 @@ describe("会話を消す", () => {
     expect(s.alarm()).toBeGreaterThan(Date.now());
   });
 
+  it("走っている回に印を付けたところで落ちても、続きを走らせず、承認もさせない", async () => {
+    const s = sqlStorage();
+    const write = vi.fn(async () => "書いた");
+    const a = app({ tools: { write: tool(write, { replay: false }) }, beforeTool: async () => ({ approval: "よいか" }) });
+    const fake = claude([calls("write"), says("済み")]);
+    const { rt } = host(a, s);
+    void rt.ask(ask({ text: SECRET, toolNames: ["write"] })).catch(() => {});
+    await vi.waitFor(async () => expect(await rt.approvals()).toHaveLength(1));
+    await rt.ledger.forget("c1");
+    const { rt: again } = host(a, s);
+    expect(await again.decide("r1", "t1", { approve: true })).toBe(false);
+    await vi.waitFor(async () => {
+      await again.alarm();
+      expect(s.rows("select 1 from rt_run")).toEqual([]);
+    });
+    expect(traces(s, SECRET)).toEqual([]);
+    expect(write).not.toHaveBeenCalled();
+    expect(fake.bodies).toHaveLength(1);
+  });
+
   it("道具から頼んだ回の本文も消える", async () => {
     const helper = tool(async (_, scope) => {
       const task = { kind: "digest", text: SECRET, instructions: "係", toolNames: [], notes: { left: 1 } } as const;
