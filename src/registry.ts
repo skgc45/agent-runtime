@@ -4,12 +4,14 @@ import {
   defineTool,
   GenerationTask,
   hook,
+  type JsonObject,
   type ToolRegistration,
   ToolTask,
 } from "@earendil-works/pi-durable";
 import type { Schema } from "@earendil-works/pi-schema";
 import { z } from "zod";
 import { markCut } from "./models.ts";
+import { APPROVAL_EXPIRED, APPROVAL_TTL_MS, Decided, NOT_APPROVED } from "./approval.ts";
 import type { Metering } from "./metering.ts";
 import { answerOf, type LiveRun, type Stop } from "./run.ts";
 import type { RunLedger } from "./ledger.ts";
@@ -18,8 +20,11 @@ import { isRefusal, refusalOf, ToolRefusal } from "./refusal.ts";
 import type {
   AgentTool,
   App,
+  AskResult,
+  Delegated,
   Shape,
   ToolContent,
+  ToolDecision,
   ToolOutcome,
   ToolScope,
   ToolUse,
@@ -28,7 +33,7 @@ import { APP_TIMEOUT_MS, within } from "./within.ts";
 
 export const REFUSED = refusalOf("この会話からは呼べません");
 
-type ToolHooks<S extends Shape> = Pick<App<S>, "beforeTool" | "afterTool">;
+type ToolHooks<S extends Shape> = Pick<App<S>, "beforeTool" | "afterTool" | "approvalTtlMs">;
 
 type Deps<S extends Shape> = {
   hooks: ToolHooks<S>;
@@ -36,6 +41,10 @@ type Deps<S extends Shape> = {
   ledger: RunLedger;
   metering: Metering<S>;
   stop(conversationId: number, run: LiveRun<S>): void;
+  /** 道具から頼まれた回を走らせる。key は回の中で重ならない名前 */
+  delegate(run: LiveRun<S>, key: string, task: Delegated<S>): Promise<AskResult<S>>;
+  /** 道具が時間切れになった。頼んでいた回も止める */
+  abandon(run: LiveRun<S>, callId: string): void;
 };
 
 const messageOf = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
@@ -48,9 +57,11 @@ const textOf = (output: string | ToolContent[]): string =>
 function scopeOf<S extends Shape>(
   run: LiveRun<S>,
   callId: string,
-  metering: Metering<S>,
+  deps: Pick<Deps<S>, "metering" | "delegate">,
   signal: AbortSignal,
+  replay = false,
 ): ToolScope<S> {
+  let asked = 0;
   return {
     requestId: run.requestId,
     runId: run.runId,
@@ -65,10 +76,15 @@ function scopeOf<S extends Shape>(
     },
     callId,
     signal,
-    markWrote: () => {
-      run.wrote = true;
+    markWrote: () => run.markWrote(),
+    addUsage: (usage) => deps.metering.addTool(run, usage),
+    delegate: async ({ key = String(asked++), ...task }) => {
+      if (!replay) throw new Error("delegate は replay: true の道具の run からだけ呼べます");
+      if (run.parent) throw new Error("頼まれた回から、さらに頼むことはできません");
+      signal.throwIfAborted();
+      if (run.stopped !== null) throw new Error("この回は止められました");
+      return deps.delegate(run, `${callId}/${key}`, task);
     },
-    addUsage: (usage) => metering.addTool(run, usage),
   };
 }
 
@@ -94,7 +110,7 @@ async function runTool<S extends Shape>(
   args: unknown,
   run: LiveRun<S>,
   callId: string,
-  metering: Metering<S>,
+  deps: Deps<S>,
   dropped: AbortSignal,
 ): Promise<string | ToolContent[]> {
   const limitMs = tool.timeoutMs ?? APP_TIMEOUT_MS;
@@ -105,10 +121,13 @@ async function runTool<S extends Shape>(
   );
   const signal = AbortSignal.any([dropped, late.signal]);
   try {
-    const scope = scopeOf(run, callId, metering, signal);
+    const scope = scopeOf(run, callId, deps, signal, tool.replay);
     return await untilAborted((async () => tool.run(args, scope))(), signal);
   } catch (cause) {
-    if (late.signal.aborted && !dropped.aborted && !tool.replay) run.wrote = true;
+    if (late.signal.aborted && !dropped.aborted) {
+      if (tool.replay) deps.abandon(run, callId);
+      else run.markWrote();
+    }
     if (cause instanceof ToolRefusal && !signal.aborted) return refusalOf(cause.message);
     throw cause;
   } finally {
@@ -162,19 +181,32 @@ function afterHook<S extends Shape>(
   };
 }
 
-/** 断るなら理由を返す。投げたら道具の失敗 */
+type Passed = { refused: string } | { refused?: undefined; input: unknown; approval?: string | undefined };
+
+/** 断るなら理由を、通すなら走らせる入力を返す。投げたら道具の失敗 */
 async function guard<S extends Shape>(
   hooks: ToolHooks<S>,
+  tool: AgentTool<S>,
   use: ToolUse,
   scope: ToolScope<S>,
   dropped: AbortSignal,
-): Promise<string | undefined> {
+): Promise<Passed> {
+  let said: ToolDecision;
   try {
-    return await untilAborted(within((async () => hooks.beforeTool?.(use, scope))()), dropped);
+    said = await untilAborted(within((async () => hooks.beforeTool?.(use, scope))()), dropped);
   } catch (cause) {
-    if (cause instanceof ToolRefusal && !dropped.aborted) return cause.message;
+    if (cause instanceof ToolRefusal && !dropped.aborted) return { refused: cause.message };
     throw cause;
   }
+  if (typeof said === "string") return { refused: said };
+  if (said?.approval !== undefined && tool.replay) {
+    throw new Error("承認を待てるのは replay: false の道具だけです");
+  }
+  if (said?.input === undefined) return { input: use.input, approval: said?.approval };
+  if (!tool.inputSchema.safeParse(said.input).success) {
+    throw new Error("beforeTool が書き換えた入力の形が違います");
+  }
+  return { input: said.input, approval: said.approval };
 }
 
 async function failCall<S extends Shape>(
@@ -214,24 +246,30 @@ export function piTools<S extends Shape>(
         const run = deps.runs.get(api.conversationId);
         if (!run) return { output: [{ type: "text", text: REFUSED }] };
         if (run.stopped !== null) return { output: [{ type: "text", text: REFUSED }] };
-        run.doing.set(api.callId, name);
+        run.begin(api.callId, name);
         const dropped = context.abortSignal ?? new AbortController().signal;
-        const use: ToolUse = { name, input: args, replay: tool.replay };
-        const hookScope = scopeOf(run, api.callId, deps.metering, dropped);
-        const after = afterHook(deps.hooks, use, hookScope, dropped);
+        let use: ToolUse = { name, input: args, replay: tool.replay };
+        const hookScope = scopeOf(run, api.callId, deps, dropped);
+        const after =
+          deps.hooks.afterTool &&
+          ((outcome: ToolOutcome) => afterHook(deps.hooks, use, hookScope, dropped)?.(outcome));
         const keep = (output: string | ToolContent[], unhooked = false) =>
           keepCall(deps.ledger, run, api.callId, use, output, unhooked);
         const started = Date.now();
         try {
-          const refused = run.cleared.delete(api.callId)
-            ? undefined
-            : await guard(deps.hooks, use, hookScope, dropped);
+          const passed: Passed = run.cleared.delete(api.callId)
+            ? { input: args }
+            : await guard(deps.hooks, tool, use, hookScope, dropped);
+          if (passed.refused === undefined) {
+            if (passed.approval !== undefined) throw new Error("承認を待てませんでした");
+            use = { ...use, input: passed.input };
+          }
           // フックを待つ間に止められていることがある
           if (run.stopped !== null) return { output: [{ type: "text", text: REFUSED }] };
           const output =
-            refused === undefined
-              ? await runTool(name, tool, args, run, api.callId, deps.metering, dropped)
-              : refusalOf(refused);
+            passed.refused === undefined
+              ? await runTool(name, tool, use.input, run, api.callId, deps, dropped)
+              : refusalOf(passed.refused);
           // 書いたあとフックの途中で落ちても、中断と伝えて二重に書かせない
           if (after && !tool.replay) await keep(output, true);
           const shown = (await after?.(finished(output, Date.now() - started))) ?? output;
@@ -250,7 +288,7 @@ export function piTools<S extends Shape>(
           }
           throw shown === undefined ? cause : new Error(textOf(shown));
         } finally {
-          run.doing.delete(api.callId);
+          run.end(api.callId);
           haltIfIdle(run, () => deps.stop(api.conversationId, run));
         }
       },
@@ -324,26 +362,59 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
     beforeTool: async (call, api, context) => {
       const run = runs.get(api.conversationId);
       if (!deps.hooks.beforeTool || !run || run.stopped !== null) return undefined;
-      if (table[call.name]?.replay !== false) return undefined;
+      const tool = table[call.name];
+      if (tool?.replay !== false) return undefined;
       // 断ったあとに落ちた。判定を変えると、控えた断りが、走った道具の結果に見える
       if (run.callOf(call.id)) return { block: "" };
       const dropped = context.abortSignal ?? new AbortController().signal;
-      const use: ToolUse = { name: call.name, input: call.arguments, replay: false };
-      const scope = scopeOf(run, call.id, metering, dropped);
-      run.doing.set(call.id, call.name);
+      let use: ToolUse = { name: call.name, input: call.arguments, replay: false };
+      const scope = scopeOf(run, call.id, deps, dropped);
+      run.begin(call.id, call.name);
       try {
-        const refused = await guard(deps.hooks, use, scope, dropped);
-        if (refused === undefined) {
-          run.cleared.add(call.id);
-          return undefined;
+        const held = await ledger.approval(run, call.id);
+        const now = api.now();
+        if (held && held.decision === null && now < held.expires_at) {
+          run.waiting.add(call.id);
+          return { sleep: { until: held.expires_at, signals: [Decided.key(call.id)] } };
         }
-        await keepCall(ledger, run, call.id, use, refusalOf(refused), !!deps.hooks.afterTool);
+        run.waiting.delete(call.id);
+        if (held) {
+          run.waits = await ledger.waitsOf(run.conversationId);
+          use = { ...use, input: JSON.parse(held.input_json) };
+        }
+        const passed: Passed =
+          held && held.decision !== 1
+            ? { refused: held.decision === null ? APPROVAL_EXPIRED : (held.note ?? NOT_APPROVED) }
+            : await guard(deps.hooks, tool, use, scope, dropped);
+        if (passed.refused === undefined) {
+          // 承認されたのは控えた入力なので、書き換え直させない
+          const input = held ? use.input : passed.input;
+          use = { ...use, input };
+          if (!held && passed.approval !== undefined) {
+            if (run.parent) throw new Error("頼まれた回の中では、承認を待てません");
+            if (run.stopped !== null) return undefined;
+            const expires = now + (deps.hooks.approvalTtlMs ?? APPROVAL_TTL_MS);
+            const asked = { callId: call.id, name: call.name, input, reason: passed.approval };
+            await ledger.askApproval(run, { ...asked, taskId: api.taskId, now, expires });
+            run.waits.push({ from: now, to: null, expires });
+            run.waiting.add(call.id);
+            const { requestId, runId } = run;
+            run.emit({
+              type: "approval",
+              approval: { requestId, runId, ...asked, askedAt: now, expiresAt: expires },
+            });
+            return { sleep: { until: expires, signals: [Decided.key(call.id)] } };
+          }
+          run.cleared.add(call.id);
+          return input === call.arguments ? undefined : { arguments: input as JsonObject };
+        }
+        await keepCall(ledger, run, call.id, use, refusalOf(passed.refused), !!deps.hooks.afterTool);
       } catch (cause) {
         if (dropped.aborted) throw cause;
         await failCall(ledger, run, call.id, call.name, cause);
         run.blocked.set(call.id, { use, cause });
       } finally {
-        run.doing.delete(call.id);
+        run.end(call.id);
         haltIfIdle(run, () => deps.stop(api.conversationId, run));
       }
       return { block: "" };
@@ -358,7 +429,7 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
       const failed = run.blocked.get(call.id);
       if (failed) {
         run.blocked.delete(call.id);
-        const scope = scopeOf(run, call.id, metering, dropped);
+        const scope = scopeOf(run, call.id, deps, dropped);
         const reason = reasonOf(failed.cause);
         const shown = await afterHook(deps.hooks, failed.use, scope, dropped)?.({ kind: "failed", reason, ms: 0 });
         await ledger.progress(run.requestId, { responses: run.responses, notes: run.notes });
@@ -369,7 +440,7 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
       if (!done) return undefined;
       if (!run.unhooked.has(call.id)) return { output: contentOf(done.result) };
       const use: ToolUse = { name: done.name, input: done.input, replay: false };
-      const scope = scopeOf(run, call.id, metering, dropped);
+      const scope = scopeOf(run, call.id, deps, dropped);
       const after = afterHook(deps.hooks, use, scope, dropped);
       const shown = (await after?.(finished(done.result, 0))) ?? done.result;
       await keepCall(ledger, run, call.id, use, shown, false);

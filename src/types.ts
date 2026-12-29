@@ -23,6 +23,8 @@ export type RetryProfile = {
   maxTokens?: number;
 };
 
+export type Image = { data: string; mimeType: string };
+
 export type AskInput<S extends Shape> = {
   conversationId: string;
   /** 同じ番号の2回目は、回を増やさず1回目に合流する */
@@ -30,6 +32,8 @@ export type AskInput<S extends Shape> = {
   kind: S["kind"];
   context: S["context"];
   text: string;
+  /** 問いに付ける画像（base64）。1回の問いは全部で約 1.5MB まで。turn と history には残らない */
+  images?: Image[];
   /** 毎回変わる前置き。本文の前に付く。会話に固定する指示書には入れない */
   preface?: string;
   /** 会話の中で変わらない指示書と道具。変わると新しい pi の会話を始める */
@@ -95,6 +99,8 @@ export type AskResult<S extends Shape> = {
   failures?: ToolFailure[];
   /** 上のモデルでやり直した回はそのモデル */
   retriedWith?: string;
+  /** 途中で止めて締めた理由。終わりまで走った回と、前の版で締めた回には無い */
+  stopReason?: StopReason;
   extra: S["extra"] | null;
 };
 
@@ -110,6 +116,12 @@ export type Started<S extends Shape> =
   | { state: "running"; runId: string; result: Promise<AskResult<S>> | undefined }
   | { state: "new"; result: Promise<AskResult<S>> };
 
+/** 番号だけで引いた結果。expired は、締めたあと答えを残す時間が過ぎた */
+export type Looked<S extends Shape> =
+  | { state: "unknown" }
+  | { state: "running" | "expired"; runId: string }
+  | { state: "done"; result: AskResult<S> };
+
 /** 回の途中。道具の名前だけで、入力と結果は出さない */
 export type Progress = {
   state: "running" | "done";
@@ -117,7 +129,19 @@ export type Progress = {
   calls: string[];
   /** 動いている道具 */
   doing: string[];
+  /** 承認を待っている道具。無ければ欄ごと無い */
+  approvals?: Approval[];
 };
+
+/** watch が流す1行。text は続きの分だけ */
+export type WatchEvent =
+  | { type: "text"; text: string }
+  /** ここまでの文は捨てる。道具のあと・書き直し・送り直し・やり直しで、新しい応答が始まった */
+  | { type: "reset" }
+  | { type: "tool"; name: string; state: "start" | "end" }
+  | { type: "approval"; approval: Approval }
+  /** 締めた。答えは result か ask で受け取る */
+  | { type: "done" };
 
 /** 1回の聞き取り。道具・検査・上限の判定に渡る */
 export type Run<S extends Shape> = {
@@ -142,11 +166,36 @@ export type ToolScope<S extends Shape> = Run<S> & {
   markWrote(): void;
   /** 道具の中で使った分を、この回に足す。往復に数えず、最後のモデルも替えない。回が締まったあとに足した分は、月の合計にだけ入り、結果と通知には入らない */
   addUsage(usage: UsageNumbers): Promise<void>;
+  /**
+   * 別の会話を1つ走らせ、締まるまで待つ。使った分と、書いたことは、この回のものになる。
+   * replay: true の道具からだけ呼べる。途中で落ちると道具が走り直し、同じ順（か key）の呼び出しが前の続きに合流する。
+   * 中の回からさらに頼むことと、中で承認を待つことはできない
+   */
+  delegate(task: Delegated<S>): Promise<AskResult<S>>;
+};
+
+/** 道具から頼む回。誰の回かは、頼んだ側と同じになる */
+export type Delegated<S extends Shape> = Pick<
+  AskInput<S>,
+  | "kind"
+  | "text"
+  | "images"
+  | "preface"
+  | "instructions"
+  | "toolNames"
+  | "notes"
+  | "model"
+  | "thinkingLevel"
+  | "maxTokens"
+  | "gate"
+> & {
+  /** 1つの道具から並べて頼むときの名前。無ければ呼んだ順の番号 */
+  key?: string;
 };
 
 export type ToolContent =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | ({ type: "image" } & Image);
 
 export type AgentTool<S extends Shape> = {
   description: string;
@@ -162,6 +211,30 @@ export type AgentTool<S extends Shape> = {
 
 /** フックに渡る、道具の1回の呼び出し */
 export type ToolUse = { readonly name: string; readonly input: unknown; readonly replay: boolean };
+
+/** beforeTool が返すもの。文字列は断る理由 */
+export type ToolDecision =
+  | string
+  | undefined
+  | {
+      /** この入力に書き換えて走らせる。モデルの会話には元の入力が残る */
+      input?: unknown;
+      /** 走らせる前に人の承認を待つ。文は approvals で見せる理由。replay: false の道具だけ */
+      approval?: string;
+    };
+
+/** 承認を待っている道具 */
+export type Approval = {
+  requestId: string;
+  runId: string;
+  callId: string;
+  name: string;
+  input: unknown;
+  reason: string;
+  askedAt: number;
+  /** これを過ぎたら、断ったことにする */
+  expiresAt: number;
+};
 
 export type ToolOutcome =
   | { kind: "ok" | "refused"; output: string | ToolContent[]; ms: number }
@@ -253,6 +326,7 @@ export type Settled<S extends Shape> = {
   usage: UsageTotals;
   startedAt: number;
   retriedWith?: string;
+  stopReason?: StopReason;
 };
 
 export type ModelOptions = {
@@ -266,14 +340,21 @@ export type ModelOptions = {
   fetch?: typeof fetch;
   /** false なら続きの差分だけを送る方式（thread）を使わず、毎回全文を送る。thread を断る中継先に使う。無ければ pi の既定 */
   messageThreads?: boolean;
+  /** 応答がこれだけ黙ったら切り、送り直す。無ければ5分 */
+  idleTimeoutMs?: number;
 };
 
 /** アプリが渡すもの */
 export type App<S extends Shape> = {
   models: ModelOptions;
   tools: Record<string, AgentTool<S>>;
-  /** 道具ごとに、走らせる前に呼ばれる。理由を返すか ToolRefusal を投げると、走らせずに断る。ほかの例外でも走らせず、道具の失敗にする */
-  beforeTool?(use: ToolUse, scope: ToolScope<S>): Promise<string | undefined>;
+  /**
+   * 道具ごとに、走らせる前に呼ばれる。理由を返すか ToolRefusal を投げると、走らせずに断る。ほかの例外でも走らせず、道具の失敗にする。
+   * 承認されたあとに、承認された入力でもう一度呼ばれる。そのときの input と approval は使わず、断りだけを見る
+   */
+  beforeTool?(use: ToolUse, scope: ToolScope<S>): Promise<ToolDecision>;
+  /** 承認を待つ長さ。無ければ24時間 */
+  approvalTtlMs?: number;
   /**
    * 終わった・断った・失敗した道具ごとに呼ばれる。返した値がモデルに渡り、calls に残る（失敗なら、モデルに見せる文だけが替わる）。
    * 投げたときは元の結果をそのまま渡すので、通してよいかの判定には使わない。
@@ -298,4 +379,6 @@ export type App<S extends Shape> = {
   reserve: boolean;
   /** 長くなった会話を、回の中で要約して縮める。使った分は回に足すが、見込みの行は作らない */
   compaction: boolean;
+  /** 書いている途中の文を watch に流す。検査を通す前の文なので、無ければ流さない */
+  drafts?: boolean;
 };

@@ -11,6 +11,8 @@ Cloudflare の Durable Object の中で、言語モデルのエージェント�
 - 往復・額・時間での停止、上のモデルでの1回だけのやり直し
 - 走っている回の途中経過（`progress`）と、使う人が止める操作（`stop`）
 - 使用量の控えと、締めた回の通知（少なくとも1回届く）
+- 書く前の承認待ち（`approvals`・`decide`）と、道具から別の会話に頼むこと（`delegate`）
+- 会話を消すこと（`forget`）
 
 道具の中身・指示書・検査の中身・上限の金額・権限はアプリが渡す。
 
@@ -57,10 +59,11 @@ export class MyRuntime extends DurableObject<Env> {
 }
 ```
 
-`models` には、要るときだけ次の2つを足す。どちらも会話の形に入らないので、足しても外しても会話は続く。
+`models` には、要るときだけ次の3つを足す。どれも会話の形に入らないので、足しても外しても会話は続く。
 
 - `fetch`: モデルへの要求をすべてこれで送る。サービスバインディングを通すなら `fetch: (input, init) => env.PROXY.fetch(input, init)` と書く（`env.PROXY.fetch` をそのまま渡すと `this` が外れる）。宛先は `https://api.anthropic.com` のまま届く。省くとグローバルの `fetch`
 - `messageThreads: false`: 続きの差分だけを送る方式（`thread`）を使わず、毎回全文を送る。`thread` を断る中継先で、断られて送り直す往復を省く。省くと使う
+- `idleTimeoutMs`: 応答がこれだけ黙ったら切り、送り直す。省くと5分
 
 どの道具にも共通の処理は、道具ごとに書かず `beforeTool` と `afterTool` に置く（[ADR 0002](docs/adr/0002-tool-hooks.md)）。
 
@@ -74,6 +77,33 @@ afterTool: async ({ name }, outcome, { notes }) => {
 },
 ```
 
+`beforeTool` は、断る理由のほかに `{ input, approval }` を返せる。`input` は書き換えた入力、`approval` は人に見せる理由で、書く道具（`replay: false`）を承認まで待たせる（[ADR 0003](docs/adr/0003-fill-the-gaps.md)）。
+
+```ts
+beforeTool: async ({ name }) => (name === "send" ? { approval: "メールを送ります" } : undefined),
+approvalTtlMs: 3_600_000, // 省くと24時間。過ぎたら断ったことにする
+```
+
+`RuntimeHost` の口のうち、DO のクラスから渡して使うもの。
+
+| 口 | 中身 |
+|---|---|
+| `ask`・`start` | 聞く。`start` は待たずに、始まったかを返す。画像は `images` に付ける |
+| `result(requestId)` | 番号だけで結果を引く。回は始めない |
+| `progress`・`watch` | 途中経過。`watch` は1行に1つの JSON（`WatchEvent`）を流す。文は `drafts: true` のときだけで、検査を通す前のもの |
+| `stop(requestId)` | 途中で止める |
+| `approvals`・`decide` | 承認を待っている道具の一覧と、承認・断り |
+| `forget(conversationId)` | 会話と本文を消す。走っている回は止め、終わるのを待つ |
+
+道具から別の会話に頼むときは `scope.delegate` を使う。落ちたら道具が走り直して前の続きに合流するので、`replay: true` の道具にし、頼む順を毎回同じにするか `key` を付ける。中の回が長ければ `timeoutMs` を延ばす。
+
+```ts
+run: async (input, scope) => {
+  const r = await scope.delegate({ kind: "research", text, instructions, toolNames: ["look"], notes });
+  return r.answer ?? "分かりませんでした";
+},
+```
+
 クラスは SQLite の Durable Object（`new_sqlite_classes`）にする。各欄の意味は `src/types.ts` の型に書いてある。守ること:
 
 - `context`・`notes`・関門の `state()` は DO に保存されるので、JSON にできる値だけにする。関数や接続は持たせない
@@ -83,7 +113,9 @@ afterTool: async ({ name }, outcome, { notes }) => {
 - 検査・`history`・`spend` の口も、5分返らなければ失敗として扱う。`onSweep` は20秒で待つのをやめ、裏で続ける
 - `onSettled` は同じ回で2度来ることがある。`runId` で何度来ても同じ結果になるように書く
 - `beforeTool` と `afterTool` は、途中で落ちると同じ呼び出しで2度来ることがある。記録は `runId` と `callId` で重ならないように書く
-- `progress` と `stop` は `requestId` だけで回を引き、誰の回かを見ない。番号に使う人のIDを入れるなどして、アプリが分ける
+- `result`・`progress`・`watch`・`stop`・`approvals`・`decide` は `requestId` だけで回を引き、`forget` は `conversationId` だけで会話を引く。誰のものかは見ない。番号に使う人のIDを入れるなどして、アプリが分ける
+- 承認を待つ道具があると `ask` は決まるまで返らない。`start` で始めて `result` で受け取る。同じ会話の次の問いは、決まるまで列で待つ
+- 止めた理由は `stopReason`（結果と通知の両方）で見分ける。`error` の文で比べない
 - `alarm` を渡し忘れると、落ちた回の再開も通知の送り直しも動かない
 
 入口は3つ。
@@ -102,4 +134,4 @@ npm run check   # 型・テスト・ビルド
 npm pack        # 配る tgz
 ```
 
-`shapeOf` の式、`rt_` などの表の名前と列、ログの名前は、動いているアプリの保存と監視が頼っている。列は既定値つきで足すだけにし、式と名前は変えない。pi の版を上げると保存の形も上がり、前の版では開けなくなる。
+`shapeOf` の式、`rt_` などの表の名前と列、ログの名前は、動いているアプリの保存と監視が頼っている。列は既定値つきで足すだけにし、式と名前は変えない。pi の版を上げると保存の形も上がり、前の版では開けなくなる。`forget` は pi の表の行を直接消すので、上げるときは `tests/forget.test.ts` が通ることを確かめる。
