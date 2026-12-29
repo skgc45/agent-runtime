@@ -902,15 +902,17 @@ export class RunLedger {
     }));
   }
 
-  /** 新しい順 */
+  /** 新しい順。finishedSince があれば、始めた順でなく締めた順 */
   async runs<S extends Shape>(a: RunFilter = {}): Promise<RunView<S>[]> {
     const rows = await this.#db.all<RunRow>(
       `select * from rt_run
        where forget = 0 and conv_key = coalesce(?, conv_key) and kind = coalesce(?, kind) and started_at >= ?
-       order by started_at desc, rowid desc limit ?`,
+         ${a.finishedSince === undefined ? "" : "and finished_at >= ?"}
+       order by ${a.finishedSince === undefined ? "started_at" : "finished_at"} desc, rowid desc limit ?`,
       a.conversationId ?? null,
       a.kind ?? null,
       a.since ?? 0,
+      ...(a.finishedSince === undefined ? [] : [a.finishedSince]),
       pageOf(a.limit),
     );
     return rows.map((r) => {

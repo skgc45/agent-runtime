@@ -124,6 +124,8 @@ export type RunFilter = {
   kind?: string;
   /** これ以降に始めた回 */
   since?: number;
+  /** これ以降に締めた回。渡すと、始めた順でなく締めた順で返す */
+  finishedSince?: number;
   /** 無ければ50、多くて200 */
   limit?: number;
 };

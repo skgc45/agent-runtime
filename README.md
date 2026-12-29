@@ -93,7 +93,7 @@ approvalTtlMs: 3_600_000, // 省くと24時間。過ぎたら断ったことに�
 | `progress`・`watch` | 途中経過。`watch` は1行に1つの JSON（`WatchEvent`）を流す。文は `drafts: true` のときだけで、検査を通す前のもの |
 | `stop(requestId)` | 途中で止める |
 | `approvals`・`decide` | 承認を待っている道具の一覧と、承認・断り |
-| `turns(conversationId)`・`runs(filter)`・`usage(month)` | 残してある問いと答え、回の一覧、月に使った分。表を SQL で直接読まずに、これを使う |
+| `turns(conversationId)`・`runs(filter)`・`usage(month)` | 残してある問いと答え、回の一覧（種類・始めた時刻・締めた時刻で絞れる）、月に使った分。表を SQL で直接読まずに、これを使う |
 | `forget(conversationId)` | 会話と本文を消す。走っている回は止め、終わるのを待つ |
 
 答えを決まった形で受け取るときは、`outputs` に形を登録し、`ask` に名前を渡す。合わなければ2回まで書き直させ、それでも違えば失敗にする（`retry` があれば上のモデルでやり直す）。`gate` の検査は、形の合った答えにだけかかる。

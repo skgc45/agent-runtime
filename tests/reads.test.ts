@@ -51,6 +51,32 @@ describe("控えを読む", () => {
     expect((await rt.runs()).map((r) => r.requestId)).toEqual(["a"]);
   });
 
+  it("締めた時刻で絞ると、走っている回を除いて、締めた順で返る", async () => {
+    let open = () => {};
+    const gate = new Promise<void>((r) => (open = r));
+    const wait = tool(async () => {
+      await gate;
+      return "済み";
+    });
+    const fake = claude([says("前"), calls("wait"), says("短い"), says("長い")]);
+    const { rt } = host(app({ tools: { wait } }));
+    await rt.ask(ask({ requestId: "before", conversationId: "c0" }));
+    const from = Date.now() + 1000;
+    vi.setSystemTime(from);
+    const long = rt.ask(ask({ requestId: "long", conversationId: "c1", toolNames: ["wait"] }));
+    await vi.waitFor(() => expect(fake.bodies).toHaveLength(2));
+    vi.setSystemTime(from + 1000);
+    await rt.ask(ask({ requestId: "short", conversationId: "c2" }));
+    expect((await rt.runs({ finishedSince: from })).map((r) => r.requestId)).toEqual(["short"]);
+    vi.setSystemTime(from + 2000);
+    open();
+    await long;
+    expect((await rt.runs()).map((r) => r.requestId)).toEqual(["short", "long", "before"]);
+    expect((await rt.runs({ finishedSince: from })).map((r) => r.requestId)).toEqual(["long", "short"]);
+    expect(await rt.runs({ finishedSince: from, limit: 1 })).toHaveLength(1);
+    expect(await rt.runs({ finishedSince: from + 2001 })).toEqual([]);
+  });
+
   it("走っている回と、結果を消した回も見分けられる", async () => {
     const fake = claude([says("一")]);
     const { rt } = host(app({ keepTurns: false }));
