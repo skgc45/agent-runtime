@@ -197,7 +197,7 @@ const approvalOf = (r: ApprovalRow): Approval => ({
   runId: r.run_id,
   callId: r.call_id,
   name: r.name,
-  input: inputOf(r.input_json),
+  input: inputOf(r.input_json) as object,
   reason: r.reason,
   askedAt: r.asked_at,
   expiresAt: r.expires_at,

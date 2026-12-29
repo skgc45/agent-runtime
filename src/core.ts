@@ -445,7 +445,8 @@ export class RuntimeCore<S extends Shape> {
     const row = await this.#o.ledger.run(requestId);
     if (!row) return null;
     const run = this.#liveOf(requestId)?.[1];
-    const approvals = run?.waiting.size ? await this.approvals(requestId) : [];
+    const waiting = run?.waiting.size ? await this.approvals(requestId) : [];
+    const approvals = waiting.map(({ input: _, ...rest }) => rest);
     return {
       state: row.status === "running" ? "running" : "done",
       calls: run?.calls.map((c) => c.name) ?? [],

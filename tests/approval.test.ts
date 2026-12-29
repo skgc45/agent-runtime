@@ -42,7 +42,8 @@ describe("承認を待つ", () => {
       reason: "書いてよいか",
     });
     expect(approval && approval.expiresAt - approval.askedAt).toBe(24 * HOUR);
-    expect(await rt.progress("r1")).toEqual({ state: "running", calls: [], doing: [], approvals: [approval] });
+    const { input: _, ...shown } = approval!;
+    expect(await rt.progress("r1")).toEqual({ state: "running", calls: [], doing: [], approvals: [shown] });
     expect(write).not.toHaveBeenCalled();
     // 待っているだけの間は、60秒ごとに起こさない
     await vi.waitFor(() => expect(s.alarm()).toBe(approval?.expiresAt));

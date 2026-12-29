@@ -394,7 +394,7 @@ export function buildRegistry<S extends Shape>(table: App<S>["tools"], deps: Dep
             if (run.parent) throw new Error("頼まれた回の中では、承認を待てません");
             if (run.stopped !== null) return undefined;
             const expires = now + (deps.hooks.approvalTtlMs ?? APPROVAL_TTL_MS);
-            const asked = { callId: call.id, name: call.name, input, reason: passed.approval };
+            const asked = { callId: call.id, name: call.name, input: input as object, reason: passed.approval };
             await ledger.askApproval(run, { ...asked, taskId: api.taskId, now, expires });
             run.waits.push({ from: now, to: null, expires });
             run.waiting.add(call.id);
